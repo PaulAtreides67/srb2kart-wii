@@ -1,0 +1,5061 @@
+// SONIC ROBO BLAST 2
+//-----------------------------------------------------------------------------
+// Copyright (C) 1993-1996 by id Software, Inc.
+// Copyright (C) 1998-2000 by DooM Legacy Team.
+// Copyright (C) 1999-2018 by Sonic Team Junior.
+//
+// This program is free software distributed under the
+// terms of the GNU General Public License, version 2.
+// See the 'LICENSE' file for more details.
+//-----------------------------------------------------------------------------
+/// \file  p_setup.c
+/// \brief Do all the WAD I/O, get map description, set up initial state and misc. LUTs
+
+#include "doomdef.h"
+#include "d_main.h"
+#include "byteptr.h"
+#include "g_game.h"
+
+#include "p_local.h"
+#include "p_setup.h"
+#include "p_spec.h"
+#include "p_saveg.h"
+
+#include "i_time.h"
+#include "i_sound.h" // for I_PlayCD()..
+#include "i_video.h" // for I_FinishUpdate()..
+#include "r_sky.h"
+#include "i_system.h"
+
+#include "r_data.h"
+#include "r_things.h"
+#include "r_sky.h"
+#include "r_draw.h"
+#include "r_fps.h" // R_ResetViewInterpolation in level load
+
+#include "s_sound.h"
+#include "st_stuff.h"
+#include "w_wad.h"
+#include "z_zone.h"
+#include "r_splats.h"
+
+#include "hu_stuff.h"
+#include "console.h"
+
+#include "m_misc.h"
+#include "m_fixed.h"
+#include "m_random.h"
+
+#include "dehacked.h" // for map headers
+#include "r_main.h"
+#include "m_cond.h" // for emblems
+
+#include "m_argv.h"
+
+#include "p_polyobj.h"
+
+#include "v_video.h"
+
+#include "filesrch.h" // refreshdirmenu
+
+// wipes
+#include "f_finale.h"
+
+#include "md5.h" // map MD5
+
+// for LUAh_MapLoad
+#include "lua_script.h"
+#include "lua_hook.h"
+
+#if !defined (UNDER_CE)
+#include <time.h>
+#endif
+
+#if defined (_WIN32) || defined (_WIN32_WCE)
+#include <malloc.h>
+#include <math.h>
+#endif
+#ifdef HWRENDER
+#include "hardware/hw_main.h"
+#include "hardware/hw_light.h"
+#ifdef _WII
+#include "hardware/hw_drv.h" // the driver's texture memory
+#include "hardware/r_gx.h" // and its count of where the time goes
+#endif
+#endif
+
+#include "p_slopes.h"
+
+// SRB2Kart
+#include "k_kart.h"
+
+//
+// Map MD5, calculated on level load.
+// Sent to clients in PT_SERVERINFO.
+//
+unsigned char mapmd5[16];
+
+//
+// MAP related Lookup tables.
+// Store VERTEXES, LINEDEFS, SIDEDEFS, etc.
+//
+
+size_t numvertexes, numsegs, numsectors, numsubsectors, numnodes, numlines, numsides, nummapthings;
+vertex_t *vertexes;
+seg_t *segs;
+sector_t *sectors;
+subsector_t *subsectors;
+node_t *nodes;
+line_t *lines;
+side_t *sides;
+mapthing_t *mapthings;
+INT32 numstarposts;
+boolean levelloading;
+UINT8 levelfadecol;
+
+// BLOCKMAP
+// Created from axis aligned bounding box
+// of the map, a rectangular array of
+// blocks of size ...
+// Used to speed up collision detection
+// by spatial subdivision in 2D.
+//
+// Blockmap size.
+INT32 bmapwidth, bmapheight; // size in mapblocks
+
+INT32 *blockmap; // INT32 for large maps
+// offsets in blockmap are from here
+INT32 *blockmaplump; // Big blockmap
+
+// origin of block map
+fixed_t bmaporgx, bmaporgy;
+// for thing chains
+mobj_t **blocklinks;
+#ifdef _WII
+mobj_t **blockotherlinks;
+UINT32 blocklinkchanges;
+boolean blockotherbroken;
+
+// (r_state.h)
+UINT32 wiiworldepoch = 1;
+UINT32 *wiisidestamp = NULL, *wiilinestamp = NULL;
+wiilinehot_t *wiilinehot = NULL;
+UINT32 wiisidestampmax = 0, wiilinestampmax = 0;
+UINT32 wiitexanimstamp = 0, wiiflatanimstamp = 0, wiiallstamp = 0;
+#endif
+
+// REJECT
+// For fast sight rejection.
+// Speeds up enemy AI by skipping detailed LineOf Sight calculation.
+// Without special effect, this could be used as a PVS lookup as well.
+//
+UINT8 *rejectmatrix;
+
+// Maintain single and multi player starting spots.
+INT32 numdmstarts, numcoopstarts, numredctfstarts, numbluectfstarts;
+
+mapthing_t *deathmatchstarts[MAX_DM_STARTS];
+mapthing_t *playerstarts[MAXPLAYERS];
+mapthing_t *bluectfstarts[MAXPLAYERS];
+mapthing_t *redctfstarts[MAXPLAYERS];
+
+// Global state for PartialAddWadFile/MultiSetupWadFiles
+// Might be replacable with parameters, but non-trivial when the functions are called on separate tics
+static SINT8 partadd_stage = -1;
+static boolean partadd_replacescurrentmap = false;
+static boolean partadd_important = false;
+#ifdef _WII
+static UINT16 partadd_firstwad = UINT16_MAX; // the first of the files added since the last set-up
+#endif
+
+/** Logs an error about a map being corrupt, then terminate.
+  * This allows reporting highly technical errors for usefulness, without
+  * confusing a novice map designer who simply needs to run ZenNode.
+  *
+  * If logging is disabled in this compile, or the log file is not opened, the
+  * full technical details are printed in the I_Error() message.
+  *
+  * \param msg The message to log. This message can safely result from a call
+  *            to va(), since that function is not used here.
+  * \todo Fix the I_Error() message. On some implementations the logfile may
+  *       not be called log.txt.
+  * \sa CON_LogMessage, I_Error
+  */
+FUNCNORETURN static ATTRNORETURN void CorruptMapError(const char *msg)
+{
+	// don't use va() because the calling function probably uses it
+	char mapnum[10];
+
+	sprintf(mapnum, "%hd", gamemap);
+	CON_LogMessage("Map ");
+	CON_LogMessage(mapnum);
+	CON_LogMessage(" is corrupt: ");
+	CON_LogMessage(msg);
+	CON_LogMessage("\n");
+	I_Error("Invalid or corrupt map.\nLook in log file or text console for technical details.");
+}
+
+#define NUMLAPS_DEFAULT 3
+
+/** Clears the data from a single map header.
+  *
+  * \param i Map number to clear header for.
+  * \sa P_ClearMapHeaderInfo
+  */
+static void P_ClearSingleMapHeaderInfo(INT16 i)
+{
+	const INT16 num = (INT16)(i-1);
+	DEH_WriteUndoline("LEVELNAME", mapheaderinfo[num]->lvlttl, UNDO_NONE);
+	mapheaderinfo[num]->lvlttl[0] = '\0';
+	DEH_WriteUndoline("SUBTITLE", mapheaderinfo[num]->subttl, UNDO_NONE);
+	mapheaderinfo[num]->subttl[0] = '\0';
+	DEH_WriteUndoline("ZONETITLE", mapheaderinfo[num]->zonttl, UNDO_NONE); // SRB2kart
+	mapheaderinfo[num]->zonttl[0] = '\0';
+	DEH_WriteUndoline("ACT", mapheaderinfo[num]->actnum, UNDO_NONE); // SRB2kart
+	mapheaderinfo[num]->actnum[0] = '\0';
+	DEH_WriteUndoline("TYPEOFLEVEL", va("%d", mapheaderinfo[num]->typeoflevel), UNDO_NONE);
+	mapheaderinfo[num]->typeoflevel = 0;
+	DEH_WriteUndoline("NEXTLEVEL", va("%d", mapheaderinfo[num]->nextlevel), UNDO_NONE);
+	mapheaderinfo[num]->nextlevel = (INT16)(i + 1);
+	DEH_WriteUndoline("MUSIC", mapheaderinfo[num]->musname, UNDO_NONE);
+	snprintf(mapheaderinfo[num]->musname, 7, "%sM", G_BuildMapName(i));
+	mapheaderinfo[num]->musname[6] = 0;
+	DEH_WriteUndoline("MUSICTRACK", va("%d", mapheaderinfo[num]->mustrack), UNDO_NONE);
+	mapheaderinfo[num]->mustrack = 0;
+	DEH_WriteUndoline("MUSICPOS", va("%d", mapheaderinfo[num]->muspos), UNDO_NONE);
+	mapheaderinfo[num]->muspos = 0;
+	DEH_WriteUndoline("MUSICINTERFADEOUT", va("%d", mapheaderinfo[num]->musinterfadeout), UNDO_NONE);
+	mapheaderinfo[num]->musinterfadeout = 0;
+	DEH_WriteUndoline("MUSICINTER", mapheaderinfo[num]->musintername, UNDO_NONE);
+	mapheaderinfo[num]->musintername[0] = '\0';
+	DEH_WriteUndoline("FORCECHARACTER", va("%d", mapheaderinfo[num]->forcecharacter), UNDO_NONE);
+	mapheaderinfo[num]->forcecharacter[0] = '\0';
+	DEH_WriteUndoline("WEATHER", va("%d", mapheaderinfo[num]->weather), UNDO_NONE);
+	mapheaderinfo[num]->weather = 0;
+	DEH_WriteUndoline("SKYNUM", va("%d", mapheaderinfo[num]->skynum), UNDO_NONE);
+	mapheaderinfo[num]->skynum = 1;
+	DEH_WriteUndoline("SKYBOXSCALEX", va("%d", mapheaderinfo[num]->skybox_scalex), UNDO_NONE);
+	mapheaderinfo[num]->skybox_scalex = 16;
+	DEH_WriteUndoline("SKYBOXSCALEY", va("%d", mapheaderinfo[num]->skybox_scaley), UNDO_NONE);
+	mapheaderinfo[num]->skybox_scaley = 16;
+	DEH_WriteUndoline("SKYBOXSCALEZ", va("%d", mapheaderinfo[num]->skybox_scalez), UNDO_NONE);
+	mapheaderinfo[num]->skybox_scalez = 16;
+	DEH_WriteUndoline("INTERSCREEN", mapheaderinfo[num]->interscreen, UNDO_NONE);
+	mapheaderinfo[num]->interscreen[0] = '#';
+	DEH_WriteUndoline("RUNSOC", mapheaderinfo[num]->runsoc, UNDO_NONE);
+	mapheaderinfo[num]->runsoc[0] = '#';
+	DEH_WriteUndoline("SCRIPTNAME", mapheaderinfo[num]->scriptname, UNDO_NONE);
+	mapheaderinfo[num]->scriptname[0] = '#';
+	DEH_WriteUndoline("PRECUTSCENENUM", va("%d", mapheaderinfo[num]->precutscenenum), UNDO_NONE);
+	mapheaderinfo[num]->precutscenenum = 0;
+	DEH_WriteUndoline("CUTSCENENUM", va("%d", mapheaderinfo[num]->cutscenenum), UNDO_NONE);
+	mapheaderinfo[num]->cutscenenum = 0;
+	DEH_WriteUndoline("COUNTDOWN", va("%d", mapheaderinfo[num]->countdown), UNDO_NONE);
+	mapheaderinfo[num]->countdown = 0;
+	DEH_WriteUndoline("PALLETE", va("%u", mapheaderinfo[num]->palette), UNDO_NONE);
+	mapheaderinfo[num]->palette = UINT16_MAX;
+	DEH_WriteUndoline("ENCOREPAL", va("%u", mapheaderinfo[num]->encorepal), UNDO_NONE);
+	mapheaderinfo[num]->encorepal = UINT16_MAX;
+	DEH_WriteUndoline("NUMLAPS", va("%u", mapheaderinfo[num]->numlaps), UNDO_NONE);
+	mapheaderinfo[num]->numlaps = NUMLAPS_DEFAULT;
+	DEH_WriteUndoline("UNLOCKABLE", va("%s", mapheaderinfo[num]->unlockrequired), UNDO_NONE);
+	mapheaderinfo[num]->unlockrequired = -1;
+	DEH_WriteUndoline("LEVELSELECT", va("%d", mapheaderinfo[num]->levelselect), UNDO_NONE);
+	mapheaderinfo[num]->levelselect = 0;
+	DEH_WriteUndoline("BONUSTYPE", va("%d", mapheaderinfo[num]->bonustype), UNDO_NONE);
+	mapheaderinfo[num]->bonustype = 0;
+	DEH_WriteUndoline("SAVEOVERRIDE", va("%d", mapheaderinfo[num]->saveoverride), UNDO_NONE);
+	mapheaderinfo[num]->saveoverride = SAVE_DEFAULT;
+	DEH_WriteUndoline("LEVELFLAGS", va("%d", mapheaderinfo[num]->levelflags), UNDO_NONE);
+	mapheaderinfo[num]->levelflags = 0;
+	DEH_WriteUndoline("MENUFLAGS", va("%d", mapheaderinfo[num]->menuflags), UNDO_NONE);
+	mapheaderinfo[num]->menuflags = (mainwads ? 0 : LF2_EXISTSHACK); // see p_setup.c - prevents replacing maps in addons with easier versions
+	// TODO grades support for delfile (pfft yeah right)
+	P_DeleteGrades(num);
+	// SRB2Kart
+	//DEH_WriteUndoline("AUTOMAP", va("%d", mapheaderinfo[num]->automap), UNDO_NONE);
+	//mapheaderinfo[num]->automap = false;
+	DEH_WriteUndoline("MOBJSCALE", va("%d", mapheaderinfo[num]->mobj_scale), UNDO_NONE);
+	mapheaderinfo[num]->mobj_scale = FRACUNIT;
+	// an even further impossibility, delfile custom opts support
+	mapheaderinfo[num]->customopts = NULL;
+	mapheaderinfo[num]->numCustomOptions = 0;
+
+	DEH_WriteUndoline(va("# uload for map %d", i), NULL, UNDO_DONE);
+}
+
+/** Allocates a new map-header structure.
+  *
+  * \param i Index of header to allocate.
+  */
+void P_AllocMapHeader(INT16 i)
+{
+	if (!mapheaderinfo[i])
+	{
+		mapheaderinfo[i] = Z_Malloc(sizeof(mapheader_t), PU_STATIC, NULL);
+		mapheaderinfo[i]->grades = NULL;
+	}
+	P_ClearSingleMapHeaderInfo(i + 1);
+}
+
+/** NiGHTS Grades are a special structure,
+  * we initialize them here.
+  *
+  * \param i Index of header to allocate grades for
+  * \param mare The mare we're adding grades for
+  * \param grades the string from DeHackEd, we work with it ourselves
+  */
+void P_AddGradesForMare(INT16 i, UINT8 mare, char *gtext)
+{
+	INT32 g;
+	char *spos = gtext;
+
+	CONS_Debug(DBG_SETUP, "Map %d Mare %d: ", i+1, (UINT16)mare+1);
+
+	if (mapheaderinfo[i]->numGradedMares < mare+1)
+	{
+		mapheaderinfo[i]->numGradedMares = mare+1;
+		mapheaderinfo[i]->grades = Z_Realloc(mapheaderinfo[i]->grades, sizeof(nightsgrades_t) * mapheaderinfo[i]->numGradedMares, PU_STATIC, NULL);
+	}
+
+	for (g = 0; g < 6; ++g)
+	{
+		// Allow "partial" grading systems
+		if (spos != NULL)
+		{
+			mapheaderinfo[i]->grades[mare].grade[g] = atoi(spos);
+			CONS_Debug(DBG_SETUP, "%u ", atoi(spos));
+			// Grab next comma
+			spos = strchr(spos, ',');
+			if (spos)
+				++spos;
+		}
+		else
+		{
+			// Grade not reachable
+			mapheaderinfo[i]->grades[mare].grade[g] = UINT32_MAX;
+		}
+	}
+
+	CONS_Debug(DBG_SETUP, "\n");
+}
+
+/** And this removes the grades safely.
+  *
+  * \param i The header to remove grades from
+  */
+void P_DeleteGrades(INT16 i)
+{
+	if (mapheaderinfo[i]->grades)
+		Z_Free(mapheaderinfo[i]->grades);
+
+	mapheaderinfo[i]->grades = NULL;
+	mapheaderinfo[i]->numGradedMares = 0;
+}
+
+/** And this fetches the grades
+  *
+  * \param pscore The player's score.
+  * \param map The game map.
+  * \param mare The mare to test.
+  */
+UINT8 P_GetGrade(UINT32 pscore, INT16 map, UINT8 mare)
+{
+	INT32 i;
+
+	// Determining the grade
+	if (mapheaderinfo[map-1] && mapheaderinfo[map-1]->grades && mapheaderinfo[map-1]->numGradedMares >= mare + 1)
+	{
+		INT32 pgrade = 0;
+		for (i = 0; i < 6; ++i)
+		{
+			if (pscore >= mapheaderinfo[map-1]->grades[mare].grade[i])
+				++pgrade;
+		}
+		return (UINT8)pgrade;
+	}
+	return 0;
+}
+
+UINT8 P_HasGrades(INT16 map, UINT8 mare)
+{
+	// Determining the grade
+	// Mare 0 is treated as overall and is true if ANY grades exist
+	if (mapheaderinfo[map-1] && mapheaderinfo[map-1]->grades
+		&& (mare == 0 || mapheaderinfo[map-1]->numGradedMares >= mare))
+		return true;
+	return false;
+}
+
+UINT32 P_GetScoreForGrade(INT16 map, UINT8 mare, UINT8 grade)
+{
+	// Get the score for the grade... if it exists
+	if (grade == GRADE_F || grade > GRADE_S || !P_HasGrades(map, mare)) return 0;
+
+	return mapheaderinfo[map-1]->grades[mare].grade[grade-1];
+}
+
+/** Loads the vertexes for a level.
+  *
+  * \param lump VERTEXES lump number.
+  * \sa ML_VERTEXES
+  */
+
+static inline void P_LoadRawVertexes(UINT8 *data, size_t i)
+{
+	mapvertex_t *ml;
+	vertex_t *li;
+
+	numvertexes = i / sizeof (mapvertex_t);
+
+	if (numvertexes <= 0)
+		I_Error("Level has no vertices"); // instead of crashing
+
+	// Allocate zone memory for buffer.
+	vertexes = Z_Calloc(numvertexes * sizeof (*vertexes), PU_LEVEL, NULL);
+
+	ml = (mapvertex_t *)data;
+	li = vertexes;
+
+	// Copy and convert vertex coordinates, internal representation as fixed.
+	for (i = 0; i < numvertexes; i++, li++, ml++)
+	{
+		li->x = SHORT(ml->x)<<FRACBITS;
+		li->y = SHORT(ml->y)<<FRACBITS;
+	}
+}
+
+static inline void P_LoadVertexes(lumpnum_t lumpnum)
+{
+	UINT8 *data = W_CacheLumpNum(lumpnum, PU_STATIC);
+	P_LoadRawVertexes(data, W_LumpLength(lumpnum));
+	Z_Free(data);
+}
+
+/** Computes the length of a seg in fracunits.
+  *
+  * \param seg Seg to compute length for.
+  * \return Length in fracunits.
+  */
+fixed_t P_SegLength(seg_t *seg)
+{
+	INT64 dx = (seg->v2->x - seg->v1->x)>>1;
+	INT64 dy = (seg->v2->y - seg->v1->y)>>1;
+	return FixedHypot(dx, dy)<<1;
+}
+
+#ifdef HWRENDER
+/** Computes the length of a seg as a float.
+  * This is needed for OpenGL.
+  *
+  * \param seg Seg to compute length for.
+  * \return Length as a float.
+  */
+static inline float P_SegLengthFloat(seg_t *seg)
+{
+	float dx, dy;
+
+	// make a vector (start at origin)
+	dx = FIXED_TO_FLOAT(seg->v2->x - seg->v1->x);
+	dy = FIXED_TO_FLOAT(seg->v2->y - seg->v1->y);
+
+	return (float)hypot(dx, dy);
+}
+#endif
+
+/** Loads the SEGS resource from a level.
+  *
+  * \param lump Lump number of the SEGS resource.
+  * \sa ::ML_SEGS
+  */
+static void P_LoadRawSegs(UINT8 *data, size_t i)
+{
+	INT32 linedef, side;
+	mapseg_t *ml;
+	seg_t *li;
+	line_t *ldef;
+
+	numsegs = i / sizeof (mapseg_t);
+	if (numsegs <= 0)
+		I_Error("Level has no segs"); // instead of crashing
+	segs = Z_Calloc(numsegs * sizeof (*segs), PU_LEVEL, NULL);
+
+	ml = (mapseg_t *)data;
+	li = segs;
+	for (i = 0; i < numsegs; i++, li++, ml++)
+	{
+		li->v1 = &vertexes[SHORT(ml->v1)];
+		li->v2 = &vertexes[SHORT(ml->v2)];
+
+		li->length = P_SegLength(li);
+#ifdef HWRENDER
+		if (rendermode == render_opengl)
+			li->flength = P_SegLengthFloat(li);
+		li->pv1 = li->pv2 = NULL;
+#endif
+
+		li->angle = (SHORT(ml->angle))<<FRACBITS;
+		li->offset = (SHORT(ml->offset))<<FRACBITS;
+		linedef = SHORT(ml->linedef);
+		ldef = &lines[linedef];
+		li->linedef = ldef;
+		li->side = side = SHORT(ml->side);
+		li->sidedef = &sides[ldef->sidenum[side]];
+		li->frontsector = sides[ldef->sidenum[side]].sector;
+		if (ldef-> flags & ML_TWOSIDED)
+			li->backsector = sides[ldef->sidenum[side^1]].sector;
+		else
+			li->backsector = 0;
+
+		li->numlights = 0;
+		li->rlights = NULL;
+	}
+}
+
+static void P_LoadSegs(lumpnum_t lumpnum)
+{
+	UINT8 *data = W_CacheLumpNum(lumpnum, PU_STATIC);
+	P_LoadRawSegs(data, W_LumpLength(lumpnum));
+	Z_Free(data);
+}
+
+
+/** Loads the SSECTORS resource from a level.
+  *
+  * \param lump Lump number of the SSECTORS resource.
+  * \sa ::ML_SSECTORS
+  */
+static inline void P_LoadRawSubsectors(void *data, size_t i)
+{
+	mapsubsector_t *ms;
+	subsector_t *ss;
+
+	numsubsectors = i / sizeof (mapsubsector_t);
+	if (numsubsectors <= 0)
+		I_Error("Level has no subsectors (did you forget to run it through a nodesbuilder?)");
+	ss = subsectors = Z_Calloc(numsubsectors * sizeof (*subsectors), PU_LEVEL, NULL);
+
+	ms = (mapsubsector_t *)data;
+
+	for (i = 0; i < numsubsectors; i++, ss++, ms++)
+	{
+		ss->sector = NULL;
+		ss->numlines = SHORT(ms->numsegs);
+		ss->firstline = SHORT(ms->firstseg);
+#ifdef FLOORSPLATS
+		ss->splats = NULL;
+#endif
+		ss->validcount = 0;
+	}
+}
+
+static void P_LoadSubsectors(lumpnum_t lumpnum)
+{
+	UINT8 *data = W_CacheLumpNum(lumpnum, PU_STATIC);
+	P_LoadRawSubsectors(data, W_LumpLength(lumpnum));
+	Z_Free(data);
+}
+
+//
+// P_LoadSectors
+//
+
+//
+// levelflats
+//
+#define MAXLEVELFLATS 256
+
+size_t numlevelflats;
+levelflat_t *levelflats;
+
+//SoM: Other files want this info.
+size_t P_PrecacheLevelFlats(void)
+{
+	lumpnum_t lump;
+	size_t i, flatmemory = 0;
+
+	//SoM: 4/18/2000: New flat code to make use of levelflats.
+	for (i = 0; i < numlevelflats; i++)
+	{
+		lump = levelflats[i].lumpnum;
+		if (devparm)
+			flatmemory += W_LumpLength(lump);
+		R_GetFlat(lump);
+	}
+	return flatmemory;
+}
+
+// help function for P_LoadSectors, find a flat in the active wad files,
+// allocate an id for it, and set the levelflat (to speedup search)
+//
+INT32 P_AddLevelFlat(const char *flatname, levelflat_t *levelflat)
+{
+	size_t i;
+#ifdef WIIFASTLOAD
+	// A sector mostly has the floor of the one before it. (No name is in
+	// the list twice, so where it is found is where the scan would find it.)
+	static size_t lastfound = 0;
+
+	if (lastfound < numlevelflats && strnicmp(levelflat[lastfound].name,flatname,8)==0)
+		return (INT32)lastfound;
+#endif
+
+	//
+	//  first scan through the already found flats
+	//
+	for (i = 0; i < numlevelflats; i++, levelflat++)
+		if (strnicmp(levelflat->name,flatname,8)==0)
+			break;
+#ifdef WIIFASTLOAD
+	lastfound = i;
+#endif
+
+	// that flat was already found in the level, return the id
+	if (i == numlevelflats)
+	{
+		// store the name
+		strlcpy(levelflat->name, flatname, sizeof (levelflat->name));
+		strupr(levelflat->name);
+
+		// store the flat lump number
+		levelflat->lumpnum = R_GetFlatNumForName(flatname);
+
+#ifndef ZDEBUG
+		CONS_Debug(DBG_SETUP, "flat #%03d: %s\n", atoi(sizeu1(numlevelflats)), levelflat->name);
+#endif
+
+		numlevelflats++;
+
+		if (numlevelflats >= MAXLEVELFLATS)
+			I_Error("Too many flats in level\n");
+	}
+
+	// level flat id
+	return (INT32)i;
+}
+
+// help function for Lua and $$$.sav reading
+// same as P_AddLevelFlat, except this is not setup so we must realloc levelflats to fit in the new flat
+// no longer a static func in lua_maplib.c because p_saveg.c also needs it
+//
+INT32 P_AddLevelFlatRuntime(const char *flatname)
+{
+	size_t i;
+	levelflat_t *levelflat = levelflats;
+
+	//
+	//  first scan through the already found flats
+	//
+	for (i = 0; i < numlevelflats; i++, levelflat++)
+		if (strnicmp(levelflat->name,flatname,8)==0)
+			break;
+
+	// that flat was already found in the level, return the id
+	if (i == numlevelflats)
+	{
+		// allocate new flat memory
+		levelflats = Z_Realloc(levelflats, (numlevelflats + 1) * sizeof(*levelflats), PU_LEVEL, NULL);
+		levelflat = levelflats+i;
+
+		// store the name
+		strlcpy(levelflat->name, flatname, sizeof (levelflat->name));
+		strupr(levelflat->name);
+
+		// store the flat lump number
+		levelflat->lumpnum = R_GetFlatNumForName(flatname);
+
+#ifndef ZDEBUG
+		CONS_Debug(DBG_SETUP, "flat #%03d: %s\n", atoi(sizeu1(numlevelflats)), levelflat->name);
+#endif
+
+		numlevelflats++;
+	}
+
+	// level flat id
+	return (INT32)i;
+}
+
+// help function for $$$.sav checking
+// this simply returns the flat # for the name given
+//
+INT32 P_CheckLevelFlat(const char *flatname)
+{
+	size_t i;
+	levelflat_t *levelflat = levelflats;
+
+	//
+	//  scan through the already found flats
+	//
+	for (i = 0; i < numlevelflats; i++, levelflat++)
+		if (strnicmp(levelflat->name,flatname,8)==0)
+			break;
+
+	if (i == numlevelflats)
+		return 0; // ??? flat was not found, this should not happen!
+
+	// level flat id
+	return (INT32)i;
+}
+
+// Sets up the ingame sectors structures.
+// Lumpnum is the lumpnum of a SECTORS lump.
+static void P_LoadRawSectors(UINT8 *data, size_t i)
+{
+	mapsector_t *ms;
+	sector_t *ss;
+	levelflat_t *foundflats;
+
+	// We count how many sectors we got.
+	numsectors = i / sizeof (mapsector_t);
+	if (numsectors <= 0)
+		I_Error("Level has no sectors");
+
+	// Allocate as much memory as we need into the global sectors table.
+	sectors = Z_Calloc(numsectors*sizeof (*sectors), PU_LEVEL, NULL);
+
+	// Allocate a big chunk of memory as big as our MAXLEVELFLATS limit.
+	//Fab : FIXME: allocate for whatever number of flats - 512 different flats per level should be plenty
+	foundflats = calloc(MAXLEVELFLATS, sizeof (*foundflats));
+	if (foundflats == NULL)
+		I_Error("Ran out of memory while loading sectors\n");
+
+	numlevelflats = 0;
+
+	// For each counted sector, copy the sector raw data from our cache pointer ms, to the global table pointer ss.
+	ms = (mapsector_t *)data;
+	ss = sectors;
+	for (i = 0; i < numsectors; i++, ss++, ms++)
+	{
+		ss->floorheight = SHORT(ms->floorheight)<<FRACBITS;
+		ss->ceilingheight = SHORT(ms->ceilingheight)<<FRACBITS;
+
+		ss->floorpic = P_AddLevelFlat(ms->floorpic, foundflats);
+		ss->ceilingpic = P_AddLevelFlat(ms->ceilingpic, foundflats);
+
+		ss->lightlevel = SHORT(ms->lightlevel);
+		ss->special = SHORT(ms->special);
+		ss->tag = SHORT(ms->tag);
+		ss->nexttag = ss->firsttag = -1;
+		ss->spawn_nexttag = ss->spawn_firsttag = -1;
+
+		memset(&ss->soundorg, 0, sizeof(ss->soundorg));
+		ss->validcount = 0;
+
+		ss->thinglist = NULL;
+		ss->touching_thinglist = NULL;
+		ss->preciplist = NULL;
+		ss->touching_preciplist = NULL;
+
+		ss->floordata = NULL;
+		ss->ceilingdata = NULL;
+		ss->lightingdata = NULL;
+
+		ss->linecount = 0;
+		ss->lines = NULL;
+
+		ss->heightsec = -1;
+		ss->camsec = -1;
+		ss->floorlightsec = -1;
+		ss->ceilinglightsec = -1;
+		ss->crumblestate = 0;
+		ss->ffloors = NULL;
+		ss->lightlist = NULL;
+		ss->numlights = 0;
+		ss->attached = NULL;
+		ss->attachedsolid = NULL;
+		ss->numattached = 0;
+		ss->maxattached = 1;
+		ss->moved = true;
+
+		ss->extra_colormap = NULL;
+
+		ss->floor_xoffs = ss->ceiling_xoffs = ss->floor_yoffs = ss->ceiling_yoffs = 0;
+		ss->spawn_flr_xoffs = ss->spawn_ceil_xoffs = ss->spawn_flr_yoffs = ss->spawn_ceil_yoffs = 0;
+		ss->floorpic_angle = ss->ceilingpic_angle = 0;
+		ss->spawn_flrpic_angle = ss->spawn_ceilpic_angle = 0;
+		ss->bottommap = ss->midmap = ss->topmap = -1;
+		ss->gravity = NULL;
+		ss->cullheight = NULL;
+		ss->verticalflip = false;
+		ss->flags = 0;
+		ss->flags |= SF_FLIPSPECIAL_FLOOR;
+
+		ss->floorspeed = 0;
+		ss->ceilspeed = 0;
+
+#ifdef HWRENDER // ----- for special tricks with HW renderer -----
+		ss->pseudoSector = false;
+		ss->virtualFloor = false;
+		ss->virtualCeiling = false;
+		ss->sectorLines = NULL;
+		ss->stackList = NULL;
+		ss->lineoutLength = -1.0l;
+#endif // ----- end special tricks -----
+	}
+
+	// set the sky flat num
+	skyflatnum = P_AddLevelFlat(SKYFLATNAME, foundflats);
+
+	// copy table for global usage
+	levelflats = M_Memcpy(Z_Calloc(numlevelflats * sizeof (*levelflats), PU_LEVEL, NULL), foundflats, numlevelflats * sizeof (levelflat_t));
+	free(foundflats);
+
+	// search for animated flats and set up
+	P_SetupLevelFlatAnims();
+}
+
+static void P_LoadSectors(lumpnum_t lumpnum)
+{
+	UINT8 *data = W_CacheLumpNum(lumpnum, PU_STATIC);
+	P_LoadRawSectors(data, W_LumpLength(lumpnum));
+	Z_Free(data);
+}
+
+//
+// P_LoadNodes
+//
+static void P_LoadRawNodes(UINT8 *data, size_t i)
+{
+	UINT8 j, k;
+	mapnode_t *mn;
+	node_t *no;
+
+	numnodes = i / sizeof (mapnode_t);
+	if (numnodes <= 0)
+		I_Error("Level has no nodes");
+	nodes = Z_Calloc(numnodes * sizeof (*nodes), PU_LEVEL, NULL);
+
+	mn = (mapnode_t *)data;
+	no = nodes;
+
+	for (i = 0; i < numnodes; i++, no++, mn++)
+	{
+		no->x = SHORT(mn->x)<<FRACBITS;
+		no->y = SHORT(mn->y)<<FRACBITS;
+		no->dx = SHORT(mn->dx)<<FRACBITS;
+		no->dy = SHORT(mn->dy)<<FRACBITS;
+		for (j = 0; j < 2; j++)
+		{
+			no->children[j] = SHORT(mn->children[j]);
+			for (k = 0; k < 4; k++)
+				no->bbox[j][k] = SHORT(mn->bbox[j][k])<<FRACBITS;
+		}
+	}
+#ifdef _WII
+	R_WiiMakeNodes(); // (r_main.c)
+#endif
+}
+
+static void P_LoadNodes(lumpnum_t lumpnum)
+{
+	UINT8 *data = W_CacheLumpNum(lumpnum, PU_STATIC);
+	P_LoadRawNodes(data, W_LumpLength(lumpnum));
+	Z_Free(data);
+}
+
+//
+// P_ReloadRings
+// Used by NiGHTS, clears all ring/wing/etc items and respawns them
+//
+void P_ReloadRings(void)
+{
+	mobj_t *mo;
+	thinker_t *th;
+	size_t i, numHoops = 0;
+	// Okay, if you have more than 4000 hoops in your map,
+	// you're insane.
+	mapthing_t *hoopsToRespawn[4096];
+	mapthing_t *mt = mapthings;
+
+	// scan the thinkers to find rings/wings/hoops to unset
+	for (th = thinkercap.next; th != &thinkercap; th = th->next)
+	{
+		if (th->function.acp1 != (actionf_p1)P_MobjThinker)
+			continue;
+
+		mo = (mobj_t *)th;
+
+		if (mo->type == MT_HOOPCENTER)
+		{
+			// Hoops give me a headache
+			if (mo->threshold == 4242) // Dead hoop
+			{
+				hoopsToRespawn[numHoops++] = mo->spawnpoint;
+				P_RemoveMobj(mo);
+			}
+			continue;
+		}
+		if (!(mo->type == MT_RING || mo->type == MT_NIGHTSWING || mo->type == MT_COIN
+			|| mo->type == MT_BLUEBALL))
+			continue;
+
+		// Don't auto-disintegrate things being pulled to us
+		if (mo->flags2 & MF2_NIGHTSPULL)
+			continue;
+
+		P_RemoveMobj(mo);
+	}
+
+	// Reiterate through mapthings
+	for (i = 0; i < nummapthings; i++, mt++)
+	{
+		// Notice an omission? We handle hoops differently.
+		if (mt->type == 300 || mt->type == 308 || mt->type == 309
+		 || mt->type == 1706 || (mt->type >= 600 && mt->type <= 609)
+		 || mt->type == 1800)
+		{
+			mt->mobj = NULL;
+
+			// Z for objects Tails 05-26-2002
+			mt->z = (INT16)(R_PointInSubsector(mt->x << FRACBITS, mt->y << FRACBITS)
+				->sector->floorheight>>FRACBITS);
+
+			P_SpawnHoopsAndRings (mt);
+		}
+	}
+	for (i = 0; i < numHoops; i++)
+	{
+		P_SpawnHoopsAndRings(hoopsToRespawn[i]);
+	}
+}
+
+#ifdef SCANTHINGS
+void P_ScanThings(INT16 mapnum, INT16 wadnum, INT16 lumpnum)
+{
+	size_t i, n;
+	UINT8 *data, *datastart;
+	UINT16 type, maprings;
+	INT16 tol;
+	UINT32 flags;
+
+	tol = mapheaderinfo[mapnum-1]->typeoflevel;
+	if (!(tol & TOL_SP))
+		return;
+	flags = mapheaderinfo[mapnum-1]->levelflags;
+
+	n = W_LumpLengthPwad(wadnum, lumpnum) / (5 * sizeof (INT16));
+	//CONS_Printf("%u map things found!\n", n);
+
+	maprings = 0;
+	data = datastart = W_CacheLumpNumPwad(wadnum, lumpnum, PU_STATIC);
+	for (i = 0; i < n; i++)
+	{
+		data += 3 * sizeof (INT16); // skip x y position, angle
+		type = READUINT16(data) & 4095;
+		data += sizeof (INT16); // skip options
+
+		switch (type)
+		{
+		case 300: // MT_RING
+		case 1800: // MT_COIN
+		case 308: // red team ring
+		case 309: // blue team ring
+			maprings++;
+			break;
+		case 400: // MT_SUPERRINGBOX
+		case 414: // red ring box
+		case 415: // blue ring box
+		case 603: // 10 diagonal rings
+			maprings += 10;
+			break;
+		case 600: // 5 vertical rings
+		case 601: // 5 vertical rings
+		case 602: // 5 diagonal rings
+			maprings += 5;
+			break;
+		case 604: // 8 circle rings
+		case 609: // 16 circle rings & wings
+			maprings += 8;
+			break;
+		case 605: // 16 circle rings
+			maprings += 16;
+			break;
+		case 608: // 8 circle rings & wings
+			maprings += 4;
+			break;
+		}
+	}
+	Z_Free(datastart);
+
+	if (maprings)
+		CONS_Printf("%s has %u rings\n", G_BuildMapName(mapnum), maprings);
+}
+#endif
+
+//
+// P_LoadThings
+//
+
+static void P_PrepareRawThings(UINT8 *data, size_t i)
+{
+	mapthing_t *mt;
+
+	nummapthings = i / (5 * sizeof (INT16));
+	mapthings = Z_Calloc(nummapthings * sizeof (*mapthings), PU_LEVEL, NULL);
+
+	// Spawn axis points first so they are
+	// at the front of the list for fast searching.
+	mt = mapthings;
+	for (i = 0; i < nummapthings; i++, mt++)
+	{
+		mt->x = READINT16(data);
+		mt->y = READINT16(data);
+		mt->angle = READINT16(data);
+		mt->type = READUINT16(data);
+		mt->options = READUINT16(data);
+		mt->extrainfo = (UINT8)(mt->type >> 12);
+
+		mt->type &= 4095;
+
+		switch (mt->type)
+		{
+			case 1700: // MT_AXIS
+			case 1701: // MT_AXISTRANSFER
+			case 1702: // MT_AXISTRANSFERLINE
+				mt->mobj = NULL;
+				P_SpawnMapThing(mt);
+				break;
+			default:
+				break;
+		}
+	}
+}
+
+static void P_PrepareThings(lumpnum_t lumpnum)
+{
+	UINT8 *data = W_CacheLumpNum(lumpnum, PU_STATIC);
+	P_PrepareRawThings(data, W_LumpLength(lumpnum));
+	Z_Free(data);
+}
+
+static void P_LoadThings(void)
+{
+	size_t i;
+	mapthing_t *mt;
+
+	// Loading the things lump itself into memory is now handled in P_PrepareThings, above
+
+	mt = mapthings;
+	numhuntemeralds = 0;
+	for (i = 0; i < nummapthings; i++, mt++)
+	{
+		sector_t *mtsector = R_PointInSubsector(mt->x << FRACBITS, mt->y << FRACBITS)->sector;
+
+		// Z for objects
+		mt->z = (INT16)(
+				mtsector->f_slope ? P_GetZAt(mtsector->f_slope, mt->x << FRACBITS, mt->y << FRACBITS) :
+				mtsector->floorheight)>>FRACBITS;
+
+		if (mt->type == 1700 // MT_AXIS
+			|| mt->type == 1701 // MT_AXISTRANSFER
+			|| mt->type == 1702) // MT_AXISTRANSFERLINE
+			continue; // These were already spawned
+
+		if (mt->type == mobjinfo[MT_RANDOMITEM].doomednum)
+			nummapboxes++;
+
+		mt->mobj = NULL;
+		P_SpawnMapThing(mt);
+	}
+
+	// random emeralds for hunt
+	if (numhuntemeralds)
+	{
+		INT32 emer1, emer2, emer3;
+		INT32 timeout = 0; // keeps from getting stuck
+
+		emer1 = emer2 = emer3 = 0;
+
+		//increment spawn numbers because zero is valid.
+		emer1 = (P_RandomKey(numhuntemeralds)) + 1;
+		while (timeout++ < 100)
+		{
+			emer2 = (P_RandomKey(numhuntemeralds)) + 1;
+
+			if (emer2 != emer1)
+				break;
+		}
+
+		timeout = 0;
+		while (timeout++ < 100)
+		{
+			emer3 = (P_RandomKey(numhuntemeralds)) + 1;
+
+			if (emer3 != emer2 && emer3 != emer1)
+				break;
+		}
+
+		//decrement spawn values to the actual number because zero is valid.
+		if (emer1)
+			P_SpawnMobj(huntemeralds[emer1 - 1]->x<<FRACBITS,
+				huntemeralds[emer1 - 1]->y<<FRACBITS,
+				huntemeralds[emer1 - 1]->z<<FRACBITS, MT_EMERHUNT);
+
+		if (emer2)
+			P_SpawnMobj(huntemeralds[emer2 - 1]->x<<FRACBITS,
+				huntemeralds[emer2 - 1]->y<<FRACBITS,
+				huntemeralds[emer2 - 1]->z<<FRACBITS, MT_EMERHUNT);
+
+		if (emer3)
+			P_SpawnMobj(huntemeralds[emer3 - 1]->x<<FRACBITS,
+				huntemeralds[emer3 - 1]->y<<FRACBITS,
+				huntemeralds[emer3 - 1]->z<<FRACBITS, MT_EMERHUNT);
+	}
+
+	if (metalrecording) // Metal Sonic gets no rings to distract him.
+		return;
+
+	// Run through the list of mapthings again to spawn hoops and rings
+	mt = mapthings;
+	for (i = 0; i < nummapthings; i++, mt++)
+	{
+		if (mt->type == 300 || mt->type == 308 || mt->type == 309
+		 || mt->type == 1706 || (mt->type >= 600 && mt->type <= 609)
+		 || mt->type == 1705 || mt->type == 1713 || mt->type == 1800)
+		{
+			mt->mobj = NULL;
+
+			// Z for objects Tails 05-26-2002
+			mt->z = (INT16)(R_PointInSubsector(mt->x << FRACBITS, mt->y << FRACBITS)
+				->sector->floorheight>>FRACBITS);
+
+			P_SpawnHoopsAndRings (mt);
+		}
+	}
+}
+
+static inline void P_SpawnEmblems(void)
+{
+	INT32 i, color;
+	mobj_t *emblemmobj;
+
+	for (i = 0; i < numemblems; i++)
+	{
+		if (emblemlocations[i].level != gamemap || emblemlocations[i].type > ET_SKIN)
+			continue;
+
+		emblemmobj = P_SpawnMobj(emblemlocations[i].x<<FRACBITS, emblemlocations[i].y<<FRACBITS,
+			emblemlocations[i].z<<FRACBITS, MT_EMBLEM);
+
+		I_Assert(emblemlocations[i].sprite >= 'A' && emblemlocations[i].sprite <= 'Z');
+		P_SetMobjStateNF(emblemmobj, emblemmobj->info->spawnstate + (emblemlocations[i].sprite - 'A'));
+
+		emblemmobj->health = i+1;
+		color = M_GetEmblemColor(&emblemlocations[i]);
+
+		emblemmobj->color = (UINT8)color;
+
+		if (emblemlocations[i].collected
+			|| (emblemlocations[i].type == ET_SKIN && emblemlocations[i].var != players[0].skin))
+		{
+			P_UnsetThingPosition(emblemmobj);
+			emblemmobj->flags |= MF_NOCLIP;
+			emblemmobj->flags &= ~MF_SPECIAL;
+			emblemmobj->flags |= MF_NOBLOCKMAP;
+			emblemmobj->frame |= (tr_trans50<<FF_TRANSSHIFT);
+			P_SetThingPosition(emblemmobj);
+		}
+		else
+			emblemmobj->frame &= ~FF_TRANSMASK;
+	}
+}
+
+static void P_SpawnSecretItems(boolean loademblems)
+{
+	// Now let's spawn those funky emblem things! Tails 12-08-2002
+	if (netgame || multiplayer || majormods) // No cheating!!
+		return;
+
+	if (loademblems)
+		P_SpawnEmblems();
+}
+
+// Experimental groovy write function!
+void P_WriteThings(lumpnum_t lumpnum)
+{
+	size_t i, length;
+	mapthing_t *mt;
+	UINT8 *data;
+	UINT8 *savebuffer, *savebuf_p;
+	INT16 temp;
+
+	data = W_CacheLumpNum(lumpnum, PU_LEVEL);
+
+	savebuf_p = savebuffer = (UINT8 *)malloc(nummapthings * sizeof (mapthing_t));
+
+	if (!savebuf_p)
+	{
+		CONS_Alert(CONS_ERROR, M_GetText("No more free memory for thing writing!\n"));
+		return;
+	}
+
+	mt = mapthings;
+	for (i = 0; i < nummapthings; i++, mt++)
+	{
+		WRITEINT16(savebuf_p, mt->x);
+		WRITEINT16(savebuf_p, mt->y);
+
+		WRITEINT16(savebuf_p, mt->angle);
+
+		temp = (INT16)(mt->type + ((INT16)mt->extrainfo << 12));
+		WRITEINT16(savebuf_p, temp);
+		WRITEUINT16(savebuf_p, mt->options);
+	}
+
+	Z_Free(data);
+
+	length = savebuf_p - savebuffer;
+
+	FIL_WriteFile(va("newthings%d.lmp", gamemap), savebuffer, length);
+	free(savebuffer);
+	savebuf_p = NULL;
+
+	CONS_Printf(M_GetText("newthings%d.lmp saved.\n"), gamemap);
+}
+
+static void P_LoadRawLineDefs(UINT8 *data, size_t i)
+{
+	maplinedef_t *mld;
+	line_t *ld;
+	vertex_t *v1, *v2;
+
+	numlines = i / sizeof (maplinedef_t);
+	if (numlines <= 0)
+		I_Error("Level has no linedefs");
+	lines = Z_Calloc(numlines * sizeof (*lines), PU_LEVEL, NULL);
+#ifdef _WII
+	wiilinehot = Z_Calloc(numlines * sizeof (*wiilinehot), PU_LEVEL, NULL); // zeroed: validcount 0, not moving
+	P_ForgetLineSpecials(); // until P_SpawnSpecials has looked at these
+#endif
+
+	mld = (maplinedef_t *)data;
+	ld = lines;
+	for (i = 0; i < numlines; i++, mld++, ld++)
+	{
+		ld->flags = SHORT(mld->flags);
+		ld->special = SHORT(mld->special);
+		ld->tag = SHORT(mld->tag);
+		v1 = ld->v1 = &vertexes[SHORT(mld->v1)];
+		v2 = ld->v2 = &vertexes[SHORT(mld->v2)];
+		ld->dx = v2->x - v1->x;
+		ld->dy = v2->y - v1->y;
+
+#ifdef WALLSPLATS
+		ld->splats = NULL;
+#endif
+
+		if (!ld->dx)
+			ld->slopetype = ST_VERTICAL;
+		else if (!ld->dy)
+			ld->slopetype = ST_HORIZONTAL;
+		else if ((ld->dy > 0) == (ld->dx > 0))
+			ld->slopetype = ST_POSITIVE;
+		else
+			ld->slopetype = ST_NEGATIVE;
+
+		if (v1->x < v2->x)
+		{
+			ld->bbox[BOXLEFT] = v1->x;
+			ld->bbox[BOXRIGHT] = v2->x;
+		}
+		else
+		{
+			ld->bbox[BOXLEFT] = v2->x;
+			ld->bbox[BOXRIGHT] = v1->x;
+		}
+
+		if (v1->y < v2->y)
+		{
+			ld->bbox[BOXBOTTOM] = v1->y;
+			ld->bbox[BOXTOP] = v2->y;
+		}
+		else
+		{
+			ld->bbox[BOXBOTTOM] = v2->y;
+			ld->bbox[BOXTOP] = v1->y;
+		}
+
+		ld->sidenum[0] = SHORT(mld->sidenum[0]);
+		ld->sidenum[1] = SHORT(mld->sidenum[1]);
+
+		{
+			// cph 2006/09/30 - fix sidedef errors right away.
+			// cph 2002/07/20 - these errors are fatal if not fixed, so apply them
+			UINT8 j;
+
+			for (j=0; j < 2; j++)
+			{
+				if (ld->sidenum[j] != 0xffff && ld->sidenum[j] >= (UINT16)numsides)
+				{
+					ld->sidenum[j] = 0xffff;
+					CONS_Debug(DBG_SETUP, "P_LoadRawLineDefs: linedef %s has out-of-range sidedef number\n", sizeu1(numlines-i-1));
+				}
+			}
+		}
+
+		ld->frontsector = ld->backsector = NULL;
+#ifdef _WII
+		wiilinehot[i].validcount = 0;
+#else
+		ld->validcount = 0;
+#endif
+		ld->firsttag = ld->nexttag = -1;
+		ld->callcount = 0;
+		// killough 11/98: fix common wad errors (missing sidedefs):
+
+		if (ld->sidenum[0] == 0xffff)
+		{
+			ld->sidenum[0] = 0;  // Substitute dummy sidedef for missing right side
+			// cph - print a warning about the bug
+			CONS_Debug(DBG_SETUP, "P_LoadRawLineDefs: linedef %s missing first sidedef\n", sizeu1(numlines-i-1));
+		}
+
+		if ((ld->sidenum[1] == 0xffff) && (ld->flags & ML_TWOSIDED))
+		{
+			ld->flags &= ~ML_TWOSIDED;  // Clear 2s flag for missing left side
+			// cph - print a warning about the bug
+			CONS_Debug(DBG_SETUP, "P_LoadRawLineDefs: linedef %s has two-sided flag set, but no second sidedef\n", sizeu1(numlines-i-1));
+		}
+
+		if (ld->sidenum[0] != 0xffff && ld->special)
+			sides[ld->sidenum[0]].special = ld->special;
+		if (ld->sidenum[1] != 0xffff && ld->special)
+			sides[ld->sidenum[1]].special = ld->special;
+
+		ld->polyobj = NULL;
+#ifdef _WII
+		// bbox is final here: copy it for the blockmap walk
+		wiilinehot[i].bbox[BOXLEFT] = ld->bbox[BOXLEFT];
+		wiilinehot[i].bbox[BOXRIGHT] = ld->bbox[BOXRIGHT];
+		wiilinehot[i].bbox[BOXBOTTOM] = ld->bbox[BOXBOTTOM];
+		wiilinehot[i].bbox[BOXTOP] = ld->bbox[BOXTOP];
+#endif
+	}
+}
+
+static void P_LoadLineDefs(lumpnum_t lumpnum)
+{
+	UINT8 *data = W_CacheLumpNum(lumpnum, PU_STATIC);
+	P_LoadRawLineDefs(data, W_LumpLength(lumpnum));
+	Z_Free(data);
+}
+
+static void P_LoadLineDefs2(void)
+{
+	size_t i = numlines;
+	register line_t *ld = lines;
+	for (;i--;ld++)
+	{
+		ld->frontsector = sides[ld->sidenum[0]].sector; //e6y: Can't be -1 here
+		ld->backsector  = ld->sidenum[1] != 0xffff ? sides[ld->sidenum[1]].sector : 0;
+
+		// Repeat count for midtexture
+		if ((ld->flags & ML_EFFECT5) && (ld->sidenum[1] != 0xffff))
+		{
+			sides[ld->sidenum[0]].repeatcnt = (INT16)(((unsigned)sides[ld->sidenum[0]].textureoffset >> FRACBITS) >> 12);
+			sides[ld->sidenum[0]].textureoffset = (((unsigned)sides[ld->sidenum[0]].textureoffset >> FRACBITS) & 2047) << FRACBITS;
+			sides[ld->sidenum[1]].repeatcnt = (INT16)(((unsigned)sides[ld->sidenum[1]].textureoffset >> FRACBITS) >> 12);
+			sides[ld->sidenum[1]].textureoffset = (((unsigned)sides[ld->sidenum[1]].textureoffset >> FRACBITS) & 2047) << FRACBITS;
+		}
+
+		// Compile linedef 'text' from both sidedefs 'text' for appropriate specials.
+		switch(ld->special)
+		{
+		case 443: // Calls a named Lua function
+			if (sides[ld->sidenum[0]].text)
+			{
+				size_t len = strlen(sides[ld->sidenum[0]].text)+1;
+				if (ld->sidenum[1] != 0xffff && sides[ld->sidenum[1]].text)
+					len += strlen(sides[ld->sidenum[1]].text);
+				ld->text = Z_Malloc(len, PU_LEVEL, NULL);
+				M_Memcpy(ld->text, sides[ld->sidenum[0]].text, strlen(sides[ld->sidenum[0]].text)+1);
+				if (ld->sidenum[1] != 0xffff && sides[ld->sidenum[1]].text)
+					M_Memcpy(ld->text+strlen(ld->text)+1, sides[ld->sidenum[1]].text, strlen(sides[ld->sidenum[1]].text)+1);
+			}
+			break;
+		}
+	}
+
+	// Optimize sidedefs
+	if (M_CheckParm("-compress"))
+	{
+		side_t *newsides;
+		size_t numnewsides = 0;
+		size_t z;
+
+		for (i = 0; i < numsides; i++)
+		{
+			size_t j, k;
+			if (sides[i].sector == NULL)
+				continue;
+
+			for (k = numlines, ld = lines; k--; ld++)
+			{
+				if (ld->sidenum[0] == i)
+					ld->sidenum[0] = (UINT16)numnewsides;
+
+				if (ld->sidenum[1] == i)
+					ld->sidenum[1] = (UINT16)numnewsides;
+			}
+
+			for (j = i+1; j < numsides; j++)
+			{
+				if (sides[j].sector == NULL)
+					continue;
+
+				if (!memcmp(&sides[i], &sides[j], sizeof(side_t)))
+				{
+					// Find the linedefs that belong to this one
+					for (k = numlines, ld = lines; k--; ld++)
+					{
+						if (ld->sidenum[0] == j)
+							ld->sidenum[0] = (UINT16)numnewsides;
+
+						if (ld->sidenum[1] == j)
+							ld->sidenum[1] = (UINT16)numnewsides;
+					}
+					sides[j].sector = NULL; // Flag for deletion
+				}
+			}
+			numnewsides++;
+		}
+
+		// We're loading crap into this block anyhow, so no point in zeroing it out.
+		newsides = Z_Malloc(numnewsides * sizeof(*newsides), PU_LEVEL, NULL);
+
+		// Copy the sides to their new block of memory.
+		for (i = 0, z = 0; i < numsides; i++)
+		{
+			if (sides[i].sector != NULL)
+				M_Memcpy(&newsides[z++], &sides[i], sizeof(side_t));
+		}
+
+		CONS_Debug(DBG_SETUP, "Old sides is %s, new sides is %s\n", sizeu1(numsides), sizeu1(numnewsides));
+
+		Z_Free(sides);
+		sides = newsides;
+		numsides = numnewsides;
+	}
+}
+
+
+
+static inline void P_LoadRawSideDefs(size_t i)
+{
+	numsides = i / sizeof (mapsidedef_t);
+	if (numsides <= 0)
+		I_Error("Level has no sidedefs");
+	sides = Z_Calloc(numsides * sizeof (*sides), PU_LEVEL, NULL);
+}
+
+static inline void P_LoadSideDefs(lumpnum_t lumpnum)
+{
+	P_LoadRawSideDefs(W_LumpLength(lumpnum));
+}
+
+static void P_LoadRawSideDefs2(void *data)
+{
+	UINT16 i;
+	INT32 num;
+
+	for (i = 0; i < numsides; i++)
+	{
+		register mapsidedef_t *msd = (mapsidedef_t *)data + i;
+		register side_t *sd = sides + i;
+		register sector_t *sec;
+
+		sd->textureoffset = SHORT(msd->textureoffset)<<FRACBITS;
+		sd->rowoffset = SHORT(msd->rowoffset)<<FRACBITS;
+
+		{ /* cph 2006/09/30 - catch out-of-range sector numbers; use sector 0 instead */
+			UINT16 sector_num = SHORT(msd->sector);
+
+			if (sector_num >= numsectors)
+			{
+				CONS_Debug(DBG_SETUP, "P_LoadRawSideDefs2: sidedef %u has out-of-range sector num %u\n", i, sector_num);
+				sector_num = 0;
+			}
+			sd->sector = sec = &sectors[sector_num];
+		}
+
+		// refined to allow colormaps to work as wall textures if invalid as colormaps
+		// but valid as textures.
+
+		sd->sector = sec = &sectors[SHORT(msd->sector)];
+
+		// Colormaps!
+		switch (sd->special)
+		{
+			case 63: // variable colormap via 242 linedef
+			case 606: //SoM: 4/4/2000: Just colormap transfer
+				// SoM: R_CreateColormap will only create a colormap in software mode...
+				// Perhaps we should just call it instead of doing the calculations here.
+				if (rendermode == render_soft || rendermode == render_none)
+				{
+					if (msd->toptexture[0] == '#' || msd->bottomtexture[0] == '#')
+					{
+						sec->midmap = R_CreateColormap(msd->toptexture, msd->midtexture,
+							msd->bottomtexture);
+						sd->toptexture = sd->bottomtexture = 0;
+					}
+					else
+					{
+						if ((num = R_CheckTextureNumForName(msd->toptexture)) == -1)
+							sd->toptexture = 0;
+						else
+							sd->toptexture = num;
+						if ((num = R_CheckTextureNumForName(msd->midtexture)) == -1)
+							sd->midtexture = 0;
+						else
+							sd->midtexture = num;
+						if ((num = R_CheckTextureNumForName(msd->bottomtexture)) == -1)
+							sd->bottomtexture = 0;
+						else
+							sd->bottomtexture = num;
+					}
+					break;
+				}
+#ifdef HWRENDER
+				else
+				{
+					// for now, full support of toptexture only
+					if ((msd->toptexture[0] == '#' && msd->toptexture[1] && msd->toptexture[2] && msd->toptexture[3] && msd->toptexture[4] && msd->toptexture[5] && msd->toptexture[6])
+						|| (msd->bottomtexture[0] == '#' && msd->bottomtexture[1] && msd->bottomtexture[2] && msd->bottomtexture[3] && msd->bottomtexture[4] && msd->bottomtexture[5] && msd->bottomtexture[6]))
+					{
+						char *col;
+						RGBA_t color;
+						size_t j;
+
+						sec->midmap = R_CreateColormap(msd->toptexture, msd->midtexture,
+							msd->bottomtexture);
+						sd->toptexture = sd->bottomtexture = 0;
+#define HEX2INT(x) (x >= '0' && x <= '9' ? x - '0' : x >= 'a' && x <= 'f' ? x - 'a' + 10 : x >= 'A' && x <= 'F' ? x - 'A' + 10 : 0)
+#define ALPHA2INT(x) (x >= 'a' && x <= 'z' ? x - 'a' : x >= 'A' && x <= 'Z' ? x - 'A' : x >= '0' && x <= '9' ? 25 : 0)
+						sec->extra_colormap = &extra_colormaps[sec->midmap];
+
+						if (msd->toptexture[0] == '#' && msd->toptexture[1] && msd->toptexture[2] && msd->toptexture[3] && msd->toptexture[4] && msd->toptexture[5] && msd->toptexture[6])
+						{
+							col = msd->toptexture;
+
+							// encore mode colormaps!
+							// do it like software by aproximating a color to a palette index, and then convert it to its encore variant and then back to a color code.
+							// do this for both the start and fade colormaps.
+							
+							color.s.red = (HEX2INT(col[1]) << 4) + HEX2INT(col[2]);
+							color.s.green = (HEX2INT(col[3]) << 4) + HEX2INT(col[4]);
+							color.s.blue = (HEX2INT(col[5]) << 4) + HEX2INT(col[6]);
+
+#ifdef GLENCORE
+							if (encoremap)
+							{
+								j = encoremap[NearestColor(color.s.red, color.s.green, color.s.blue)];
+								//CONS_Printf("R_CreateColormap: encoremap[%d] = %d\n", j, encoremap[j]); -- moved encoremap upwards for optimisation
+								color = pLocalPalette[j]; // note: this sets alpha to 255, we will reset it below
+							}
+#endif
+							// alpha
+							// (set through the union, which byte it lands in depends on the CPU)
+							if (msd->toptexture[7])
+								color.s.alpha = ALPHA2INT(col[7]);
+							else
+								color.s.alpha = 25;
+							sec->extra_colormap->rgba = color.rgba;
+
+							/*nearest = NearestColor(
+								(HEX2INT(col[1]) << 4) + (HEX2INT(col[2]) << 0),
+								(HEX2INT(col[3]) << 4) + (HEX2INT(col[4]) << 0),
+								(HEX2INT(col[5]) << 4) + (HEX2INT(col[6]) << 0)
+							);
+
+							sec->extra_colormap->rgba =
+								pLocalPalette[nearest].s.red +
+								(pLocalPalette[nearest].s.green << 8) +
+								(pLocalPalette[nearest].s.blue << 16);*/
+						}
+						else
+							sec->extra_colormap->rgba = 0;
+
+						if (msd->bottomtexture[0] == '#' && msd->bottomtexture[1] && msd->bottomtexture[2] && msd->bottomtexture[3] && msd->bottomtexture[4] && msd->bottomtexture[5] && msd->bottomtexture[6])
+						{
+							col = msd->bottomtexture;
+
+							// do the exact same thing as above here.
+							
+							color.s.red = (HEX2INT(col[1]) << 4) + HEX2INT(col[2]);
+							color.s.green = (HEX2INT(col[3]) << 4) + HEX2INT(col[4]);
+							color.s.blue = (HEX2INT(col[5]) << 4) + HEX2INT(col[6]);
+
+#ifdef GLENCORE
+							if (encoremap)
+							{
+								j = encoremap[NearestColor(color.s.red, color.s.green, color.s.blue)];
+								//CONS_Printf("R_CreateColormap: encoremap[%d] = %d\n", j, encoremap[j]); -- moved encoremap upwards for optimisation
+								color = pLocalPalette[j]; // note: this sets alpha to 255, we will reset it below
+							}
+#endif
+							// alpha
+							if (msd->bottomtexture[7])
+								color.s.alpha = ALPHA2INT(col[7]);
+							else
+								color.s.alpha = 25;
+							sec->extra_colormap->fadergba = color.rgba;
+						}
+						else
+						{
+							color.rgba = 0;
+							color.s.alpha = 25; // default alpha
+							sec->extra_colormap->fadergba = color.rgba;
+						}
+#undef ALPHA2INT
+#undef HEX2INT
+					}
+					else
+					{
+						if ((num = R_CheckTextureNumForName(msd->toptexture)) == -1)
+							sd->toptexture = 0;
+						else
+							sd->toptexture = num;
+
+						if ((num = R_CheckTextureNumForName(msd->midtexture)) == -1)
+							sd->midtexture = 0;
+						else
+							sd->midtexture = num;
+
+						if ((num = R_CheckTextureNumForName(msd->bottomtexture)) == -1)
+							sd->bottomtexture = 0;
+						else
+							sd->bottomtexture = num;
+					}
+					break;
+				}
+#endif
+
+			case 413: // Change music
+			{
+				char process[8+1];
+
+				sd->toptexture = sd->midtexture = sd->bottomtexture = 0;
+				if (msd->bottomtexture[0] != '-' || msd->bottomtexture[1] != '\0')
+				{
+					M_Memcpy(process,msd->bottomtexture,8);
+					process[8] = '\0';
+					sd->bottomtexture = get_number(process);
+				}
+
+				if (!(msd->midtexture[0] == '-' && msd->midtexture[1] == '\0') || msd->midtexture[1] != '\0')
+				{
+					M_Memcpy(process,msd->midtexture,8);
+					process[8] = '\0';
+					sd->midtexture = get_number(process);
+				}
+
+				// always process if back sidedef, because we need that - symbol
+ 				sd->text = Z_Malloc(7, PU_LEVEL, NULL);
+				if (i == 1 || msd->toptexture[0] != '-' || msd->toptexture[1] != '\0')
+				{
+					M_Memcpy(process,msd->toptexture,8);
+					process[8] = '\0';
+
+					// If they type in O_ or D_ and their music name, just shrug,
+					// then copy the rest instead.
+					if ((process[0] == 'O' || process[0] == 'D') && process[7])
+						M_Memcpy(sd->text, process+2, 6);
+					else // Assume it's a proper music name.
+						M_Memcpy(sd->text, process, 6);
+					sd->text[6] = 0;
+				}
+				else
+					sd->text[0] = 0;
+				break;
+			}
+
+			case 4: // Speed pad parameters
+			case 414: // Play SFX
+			{
+				sd->toptexture = sd->midtexture = sd->bottomtexture = 0;
+				if (msd->toptexture[0] != '-' || msd->toptexture[1] != '\0')
+				{
+					char process[8+1];
+					M_Memcpy(process,msd->toptexture,8);
+					process[8] = '\0';
+					sd->toptexture = get_number(process);
+				}
+				break;
+			}
+
+			case 9: // Mace parameters
+			case 14: // Bustable block parameters
+			case 15: // Fan particle spawner parameters
+			case 425: // Calls P_SetMobjState on calling mobj
+			case 434: // Custom Power
+			case 442: // Calls P_SetMobjState on mobjs of a given type in the tagged sectors
+			{
+				char process[8*3+1];
+				memset(process,0,8*3+1);
+				sd->toptexture = sd->midtexture = sd->bottomtexture = 0;
+				if (msd->toptexture[0] == '-' && msd->toptexture[1] == '\0')
+					break;
+				else
+					M_Memcpy(process,msd->toptexture,8);
+				if (msd->midtexture[0] != '-' || msd->midtexture[1] != '\0')
+					M_Memcpy(process+strlen(process), msd->midtexture, 8);
+				if (msd->bottomtexture[0] != '-' || msd->bottomtexture[1] != '\0')
+					M_Memcpy(process+strlen(process), msd->bottomtexture, 8);
+				sd->toptexture = get_number(process);
+				break;
+			}
+
+			case 443: // Calls a named Lua function
+			{
+				char process[8*3+1];
+				memset(process,0,8*3+1);
+				sd->toptexture = sd->midtexture = sd->bottomtexture = 0;
+				if (msd->toptexture[0] == '-' && msd->toptexture[1] == '\0')
+					break;
+				else
+					M_Memcpy(process,msd->toptexture,8);
+				if (msd->midtexture[0] != '-' || msd->midtexture[1] != '\0')
+					M_Memcpy(process+strlen(process), msd->midtexture, 8);
+				if (msd->bottomtexture[0] != '-' || msd->bottomtexture[1] != '\0')
+					M_Memcpy(process+strlen(process), msd->bottomtexture, 8);
+				sd->text = Z_Malloc(strlen(process)+1, PU_LEVEL, NULL);
+				M_Memcpy(sd->text, process, strlen(process)+1);
+				break;
+			}
+
+			default: // normal cases
+				if (msd->toptexture[0] == '#')
+				{
+					char *col = msd->toptexture;
+					sd->toptexture = sd->bottomtexture =
+						((col[1]-'0')*100 + (col[2]-'0')*10 + col[3]-'0') + 1;
+					sd->midtexture = R_TextureNumForName(msd->midtexture);
+				}
+				else
+				{
+					sd->midtexture = R_TextureNumForName(msd->midtexture);
+					sd->toptexture = R_TextureNumForName(msd->toptexture);
+					sd->bottomtexture = R_TextureNumForName(msd->bottomtexture);
+				}
+				break;
+		}
+	}
+	R_ClearTextureNumCache(true);
+}
+
+
+// Delay loading texture names until after loaded linedefs.
+static void P_LoadSideDefs2(lumpnum_t lumpnum)
+{
+	UINT8 *data = W_CacheLumpNum(lumpnum, PU_STATIC);
+	P_LoadRawSideDefs2(data);
+	Z_Free(data);
+}
+
+
+static boolean LineInBlock(fixed_t cx1, fixed_t cy1, fixed_t cx2, fixed_t cy2, fixed_t bx1, fixed_t by1)
+{
+	fixed_t bbox[4];
+	line_t testline;
+	vertex_t vtest;
+
+	bbox[BOXRIGHT] = bx1 + MAPBLOCKUNITS;
+	bbox[BOXTOP] = by1 + MAPBLOCKUNITS;
+	bbox[BOXLEFT] = bx1;
+	bbox[BOXBOTTOM] = by1;
+
+	// Trivial rejection
+	if (cx1 < bbox[BOXLEFT] && cx2 < bbox[BOXLEFT])
+		return false;
+
+	if (cx1 > bbox[BOXRIGHT] && cx2 > bbox[BOXRIGHT])
+		return false;
+
+	if (cy1 < bbox[BOXBOTTOM] && cy2 < bbox[BOXBOTTOM])
+		return false;
+
+	if (cy1 > bbox[BOXTOP] && cy2 > bbox[BOXTOP])
+		return false;
+
+	// Rats, guess we gotta check
+	// if the line intersects
+	// any sides of the block.
+	cx1 <<= FRACBITS;
+	cy1 <<= FRACBITS;
+	cx2 <<= FRACBITS;
+	cy2 <<= FRACBITS;
+	bbox[BOXTOP] <<= FRACBITS;
+	bbox[BOXBOTTOM] <<= FRACBITS;
+	bbox[BOXLEFT] <<= FRACBITS;
+	bbox[BOXRIGHT] <<= FRACBITS;
+
+	testline.v1 = &vtest;
+
+	testline.v1->x = cx1;
+	testline.v1->y = cy1;
+	testline.dx = cx2 - cx1;
+	testline.dy = cy2 - cy1;
+
+	if ((testline.dx > 0) ^ (testline.dy > 0))
+		testline.slopetype = ST_NEGATIVE;
+	else
+		testline.slopetype = ST_POSITIVE;
+
+	return P_BoxOnLineSide(bbox, &testline) == -1;
+}
+
+//
+// killough 10/98:
+//
+// Rewritten to use faster algorithm.
+//
+// SSN Edit: Killough's wasn't accurate enough, sometimes excluding
+// blocks that the line did in fact exist in, so now we use
+// a fail-safe approach that puts a 'box' around each line.
+//
+// Please note: This section of code is not interchangable with TeamTNT's
+// code which attempts to fix the same problem.
+static void P_CreateBlockMap(void)
+{
+	register size_t i;
+	fixed_t minx = INT32_MAX, miny = INT32_MAX, maxx = INT32_MIN, maxy = INT32_MIN;
+	// First find limits of map
+
+	for (i = 0; i < numvertexes; i++)
+	{
+		if (vertexes[i].x>>FRACBITS < minx)
+			minx = vertexes[i].x>>FRACBITS;
+		else if (vertexes[i].x>>FRACBITS > maxx)
+			maxx = vertexes[i].x>>FRACBITS;
+		if (vertexes[i].y>>FRACBITS < miny)
+			miny = vertexes[i].y>>FRACBITS;
+		else if (vertexes[i].y>>FRACBITS > maxy)
+			maxy = vertexes[i].y>>FRACBITS;
+	}
+
+	// Save blockmap parameters
+	bmaporgx = minx << FRACBITS;
+	bmaporgy = miny << FRACBITS;
+	bmapwidth = ((maxx-minx) >> MAPBTOFRAC) + 1;
+	bmapheight = ((maxy-miny) >> MAPBTOFRAC)+ 1;
+
+	// Compute blockmap, which is stored as a 2d array of variable-sized lists.
+	//
+	// Pseudocode:
+	//
+	// For each linedef:
+	//
+	//   Map the starting and ending vertices to blocks.
+	//
+	//   Starting in the starting vertex's block, do:
+	//
+	//     Add linedef to current block's list, dynamically resizing it.
+	//
+	//     If current block is the same as the ending vertex's block, exit loop.
+	//
+	//     Move to an adjacent block by moving towards the ending block in
+	//     either the x or y direction, to the block which contains the linedef.
+
+	{
+#ifndef WIIFASTLOAD
+		typedef struct
+		{
+			INT32 n, nalloc;
+			INT32 *list;
+		} bmap_t; // blocklist structure
+#endif
+
+		size_t tot = bmapwidth * bmapheight; // size of blockmap
+#ifdef WIIFASTLOAD
+		// The lists were grown a block at a time with Z_Realloc, a few
+		// hundred thousand allocations on a big level. The lines are gone
+		// through twice instead: once to count each block's, then, with the
+		// blocks' lists laid out from the counts, to put each line in its
+		// place: the same lines in the same places. (Up to the fifty-seventh
+		// build every block and line was noted in one list grown by
+		// doubling with realloc: after four online races with 36 addons it
+		// asked for 2 MB with the heap's longest free piece at 992 KB.)
+		// One number a block, which may go outside the heap.
+#ifdef GEKKO
+		INT32 *bcount = Z_WiiLibCalloc(tot, sizeof (*bcount));
+#else
+		INT32 *bcount = calloc(tot, sizeof (*bcount));
+#endif
+		int pass;
+#else
+		bmap_t *bmap = calloc(tot, sizeof (*bmap)); // array of blocklists
+#endif
+		boolean straight;
+
+#ifdef WIIFASTLOAD
+		if (bcount == NULL) I_Error("%s: Out of memory making blockmap", "P_CreateBlockMap");
+
+		for (pass = 0; pass < 2; pass++)
+		{
+		for (i = 0; i < numlines; i++)
+#else
+		if (bmap == NULL) I_Error("%s: Out of memory making blockmap", "P_CreateBlockMap");
+
+		for (i = 0; i < numlines; i++)
+#endif
+		{
+			// starting coordinates
+			INT32 x = (lines[i].v1->x>>FRACBITS) - minx;
+			INT32 y = (lines[i].v1->y>>FRACBITS) - miny;
+			INT32 bxstart, bxend, bystart, byend, v2x, v2y, curblockx, curblocky;
+
+			v2x = lines[i].v2->x>>FRACBITS;
+			v2y = lines[i].v2->y>>FRACBITS;
+
+			// Draw a "box" around the line.
+			bxstart = (x >> MAPBTOFRAC);
+			bystart = (y >> MAPBTOFRAC);
+
+			v2x -= minx;
+			v2y -= miny;
+
+			bxend = ((v2x) >> MAPBTOFRAC);
+			byend = ((v2y) >> MAPBTOFRAC);
+
+			if (bxend < bxstart)
+			{
+				INT32 temp = bxstart;
+				bxstart = bxend;
+				bxend = temp;
+			}
+
+			if (byend < bystart)
+			{
+				INT32 temp = bystart;
+				bystart = byend;
+				byend = temp;
+			}
+
+			// Catch straight lines
+			// This fixes the error where straight lines
+			// directly on a blockmap boundary would not
+			// be included in the proper blocks.
+			if (lines[i].v1->y == lines[i].v2->y)
+			{
+				straight = true;
+				bystart--;
+				byend++;
+			}
+			else if (lines[i].v1->x == lines[i].v2->x)
+			{
+				straight = true;
+				bxstart--;
+				bxend++;
+			}
+			else
+				straight = false;
+
+			// Now we simply iterate block-by-block until we reach the end block.
+			for (curblockx = bxstart; curblockx <= bxend; curblockx++)
+			for (curblocky = bystart; curblocky <= byend; curblocky++)
+			{
+				size_t b = curblocky * bmapwidth + curblockx;
+
+				if (b >= tot)
+					continue;
+
+				if (!straight && !(LineInBlock((fixed_t)x, (fixed_t)y, (fixed_t)v2x, (fixed_t)v2y, (fixed_t)(curblockx << MAPBTOFRAC), (fixed_t)(curblocky << MAPBTOFRAC))))
+					continue;
+
+#ifdef WIIFASTLOAD
+				// A list was copied from its last line to its first: the
+				// line a block gets first is the last in its list.
+				if (pass == 0)
+					bcount[b]++;
+				else
+					blockmaplump[--bcount[b]] = (INT32)i;
+#else
+				// Increase size of allocated list if necessary
+				if (bmap[b].n >= bmap[b].nalloc)
+				{
+					// Graue 02-29-2004: make code more readable, don't realloc a null pointer
+					// (because it crashes for me, and because the comp.lang.c FAQ says so)
+					if (bmap[b].nalloc == 0)
+						bmap[b].nalloc = 8;
+					else
+						bmap[b].nalloc *= 2;
+					bmap[b].list = Z_Realloc(bmap[b].list, bmap[b].nalloc * sizeof (*bmap->list), PU_CACHE, &bmap[b].list);
+					if (!bmap[b].list)
+						I_Error("Out of Memory in P_CreateBlockMap");
+				}
+
+				// Add linedef to end of list
+				bmap[b].list[bmap[b].n++] = (INT32)i;
+#endif
+			}
+		}
+
+#ifdef WIIFASTLOAD
+		if (pass == 0)
+		{
+			// The size, as below, and where each block's list goes, as the
+			// loop below lays them out: a header word, the lines, a trailer.
+			// A block's count becomes the place after its last line.
+			size_t count = tot + 6, ndx = tot + 4, b;
+
+			for (b = 0; b < tot; b++)
+				if (bcount[b])
+					count += bcount[b] + 2;
+
+			blockmaplump = Z_Calloc(sizeof (*blockmaplump) * count, PU_LEVEL, NULL);
+
+			blockmaplump[ndx++] = 0; // the empty list at the start
+			blockmaplump[ndx++] = -1;
+
+			for (b = 0; b < tot; b++)
+				if (bcount[b])
+				{
+					blockmaplump[blockmaplump[b + 4] = (INT32)(ndx++)] = 0;
+					ndx += bcount[b];
+					bcount[b] = (INT32)ndx;
+					blockmaplump[ndx++] = -1;
+				}
+				else
+					blockmaplump[b + 4] = (INT32)(tot + 4);
+		}
+		}
+
+#ifdef GEKKO
+		Z_WiiLibFree(bcount);
+#else
+		free(bcount);
+#endif
+	}
+#else
+		// Compute the total size of the blockmap.
+		//
+		// Compression of empty blocks is performed by reserving two offset words
+		// at tot and tot+1.
+		//
+		// 4 words, unused if this routine is called, are reserved at the start.
+		{
+			size_t count = tot + 6; // we need at least 1 word per block, plus reserved's
+
+			for (i = 0; i < tot; i++)
+				if (bmap[i].n)
+					count += bmap[i].n + 2; // 1 header word + 1 trailer word + blocklist
+
+			// Allocate blockmap lump with computed count
+			blockmaplump = Z_Calloc(sizeof (*blockmaplump) * count, PU_LEVEL, NULL);
+		}
+
+		// Now compress the blockmap.
+		{
+			size_t ndx = tot += 4; // Advance index to start of linedef lists
+			bmap_t *bp = bmap; // Start of uncompressed blockmap
+
+			blockmaplump[ndx++] = 0; // Store an empty blockmap list at start
+			blockmaplump[ndx++] = -1; // (Used for compression)
+
+			for (i = 4; i < tot; i++, bp++)
+				if (bp->n) // Non-empty blocklist
+				{
+					blockmaplump[blockmaplump[i] = (INT32)(ndx++)] = 0; // Store index & header
+					do
+						blockmaplump[ndx++] = bp->list[--bp->n]; // Copy linedef list
+					while (bp->n);
+					blockmaplump[ndx++] = -1; // Store trailer
+					Z_Free(bp->list); // Free linedef list
+				}
+				else // Empty blocklist: point to reserved empty blocklist
+					blockmaplump[i] = (INT32)tot;
+
+			free(bmap); // Free uncompressed blockmap
+		}
+	}
+#endif
+	{
+		size_t count = sizeof (*blocklinks) * bmapwidth * bmapheight;
+		// clear out mobj chains (copied from from P_LoadBlockMap)
+		blocklinks = Z_Calloc(count, PU_LEVEL, NULL);
+#ifdef _WII
+		blockotherlinks = Z_Calloc(count, PU_LEVEL, NULL);
+		blockotherbroken = false;
+#endif
+		blockmap = blockmaplump + 4;
+
+		// haleyjd 2/22/06: setup polyobject blockmap
+		count = sizeof(*polyblocklinks) * bmapwidth * bmapheight;
+		polyblocklinks = Z_Calloc(count, PU_LEVEL, NULL);
+	}
+}
+
+// Split from P_LoadBlockMap for convenience
+// -- Monster Iestyn 08/01/18
+static void P_ReadBlockMapLump(INT16 *wadblockmaplump, size_t count)
+{
+	size_t i;
+	blockmaplump = Z_Calloc(sizeof (*blockmaplump) * count, PU_LEVEL, NULL);
+
+	// killough 3/1/98: Expand wad blockmap into larger internal one,
+	// by treating all offsets except -1 as unsigned and zero-extending
+	// them. This potentially doubles the size of blockmaps allowed,
+	// because Doom originally considered the offsets as always signed.
+
+	blockmaplump[0] = SHORT(wadblockmaplump[0]);
+	blockmaplump[1] = SHORT(wadblockmaplump[1]);
+	blockmaplump[2] = (INT32)(SHORT(wadblockmaplump[2])) & 0xffff;
+	blockmaplump[3] = (INT32)(SHORT(wadblockmaplump[3])) & 0xffff;
+
+	for (i = 4; i < count; i++)
+	{
+		INT16 t = SHORT(wadblockmaplump[i]);          // killough 3/1/98
+		blockmaplump[i] = t == -1 ? (INT32)-1 : (INT32) t & 0xffff;
+	}
+}
+
+//
+// P_LoadBlockMap
+//
+// Levels might not have a blockmap, so if one does not exist
+// this should return false.
+static boolean P_LoadBlockMap(lumpnum_t lumpnum)
+{
+#if 0
+	(void)lumpnum;
+	return false;
+#else
+	size_t count;
+	const char *lumpname = W_CheckNameForNum(lumpnum);
+
+	// Check if the lump exists, and if it's named "BLOCKMAP"
+	if (!lumpname || memcmp(lumpname, "BLOCKMAP", 8) != 0)
+	{
+		return false;
+	}
+
+	count = W_LumpLength(lumpnum);
+
+	if (!count || count >= 0x20000)
+		return false;
+
+	{
+		INT16 *wadblockmaplump = malloc(count); //INT16 *wadblockmaplump = W_CacheLumpNum (lump, PU_LEVEL);
+		if (!wadblockmaplump)
+			return false;
+		W_ReadLump(lumpnum, wadblockmaplump);
+		count /= 2;
+		P_ReadBlockMapLump(wadblockmaplump, count);
+		free(wadblockmaplump);
+	}
+
+	bmaporgx = blockmaplump[0]<<FRACBITS;
+	bmaporgy = blockmaplump[1]<<FRACBITS;
+	bmapwidth = blockmaplump[2];
+	bmapheight = blockmaplump[3];
+
+	// clear out mobj chains
+	count = sizeof (*blocklinks)* bmapwidth*bmapheight;
+	blocklinks = Z_Calloc(count, PU_LEVEL, NULL);
+#ifdef _WII
+	blockotherlinks = Z_Calloc(count, PU_LEVEL, NULL);
+	blockotherbroken = false;
+#endif
+	blockmap = blockmaplump+4;
+
+	// haleyjd 2/22/06: setup polyobject blockmap
+	count = sizeof(*polyblocklinks) * bmapwidth * bmapheight;
+	polyblocklinks = Z_Calloc(count, PU_LEVEL, NULL);
+	return true;
+/* Original
+		blockmaplump = W_CacheLumpNum(lump, PU_LEVEL);
+		blockmap = blockmaplump+4;
+		count = W_LumpLength (lump)/2;
+
+		for (i = 0; i < count; i++)
+			blockmaplump[i] = SHORT(blockmaplump[i]);
+
+		bmaporgx = blockmaplump[0]<<FRACBITS;
+		bmaporgy = blockmaplump[1]<<FRACBITS;
+		bmapwidth = blockmaplump[2];
+		bmapheight = blockmaplump[3];
+	}
+
+	// clear out mobj chains
+	count = sizeof (*blocklinks)*bmapwidth*bmapheight;
+	blocklinks = Z_Calloc(count, PU_LEVEL, NULL);
+	return true;
+	*/
+#endif
+}
+
+// This needs to be a separate function
+// because making both the WAD and PK3 loading code use
+// the same functions is trickier than it looks for blockmap
+// -- Monster Iestyn 09/01/18
+static boolean P_LoadRawBlockMap(UINT8 *data, size_t count, const char *lumpname)
+{
+#if 0
+	(void)data;
+	(void)count;
+	(void)lumpname;
+	return false;
+#else
+	// Check if the lump is named "BLOCKMAP"
+	if (!lumpname || memcmp(lumpname, "BLOCKMAP", 8) != 0)
+	{
+		CONS_Printf("No blockmap lump found for pk3!\n");
+		return false;
+	}
+
+	if (!count || count >= 0x20000)
+		return false;
+
+	//CONS_Printf("Reading blockmap lump for pk3...\n");
+
+	// no need to malloc anything, assume the data is uncompressed for now
+	count /= 2;
+	P_ReadBlockMapLump((INT16 *)data, count);
+
+	bmaporgx = blockmaplump[0]<<FRACBITS;
+	bmaporgy = blockmaplump[1]<<FRACBITS;
+	bmapwidth = blockmaplump[2];
+	bmapheight = blockmaplump[3];
+
+	// clear out mobj chains
+	count = sizeof (*blocklinks)* bmapwidth*bmapheight;
+	blocklinks = Z_Calloc(count, PU_LEVEL, NULL);
+#ifdef _WII
+	blockotherlinks = Z_Calloc(count, PU_LEVEL, NULL);
+	blockotherbroken = false;
+#endif
+	blockmap = blockmaplump+4;
+
+	// haleyjd 2/22/06: setup polyobject blockmap
+	count = sizeof(*polyblocklinks) * bmapwidth * bmapheight;
+	polyblocklinks = Z_Calloc(count, PU_LEVEL, NULL);
+	return true;
+#endif
+}
+
+//
+// P_GroupLines
+// Builds sector line lists and subsector sector numbers.
+// Finds block bounding boxes for sectors.
+//
+static void P_GroupLines(void)
+{
+	size_t i, j;
+	line_t *li;
+	sector_t *sector;
+	subsector_t *ss = subsectors;
+	size_t sidei;
+	seg_t *seg;
+	fixed_t bbox[4];
+
+	// look up sector number for each subsector
+	for (i = 0; i < numsubsectors; i++, ss++)
+	{
+		if (ss->firstline >= numsegs)
+			CorruptMapError(va("P_GroupLines: ss->firstline invalid "
+				"(subsector %s, firstline refers to %d of %s)", sizeu1(i), ss->firstline,
+				sizeu2(numsegs)));
+		seg = &segs[ss->firstline];
+		sidei = (size_t)(seg->sidedef - sides);
+		if (!seg->sidedef)
+			CorruptMapError(va("P_GroupLines: seg->sidedef is NULL "
+				"(subsector %s, firstline is %d)", sizeu1(i), ss->firstline));
+		if (seg->sidedef - sides < 0 || seg->sidedef - sides > (UINT16)numsides)
+			CorruptMapError(va("P_GroupLines: seg->sidedef refers to sidedef %s of %s "
+				"(subsector %s, firstline is %d)", sizeu1(sidei), sizeu2(numsides),
+				sizeu3(i), ss->firstline));
+		if (!seg->sidedef->sector)
+			CorruptMapError(va("P_GroupLines: seg->sidedef->sector is NULL "
+				"(subsector %s, firstline is %d, sidedef is %s)", sizeu1(i), ss->firstline,
+				sizeu1(sidei)));
+		ss->sector = seg->sidedef->sector;
+	}
+
+	// count number of lines in each sector
+	for (i = 0, li = lines; i < numlines; i++, li++)
+	{
+		li->frontsector->linecount++;
+
+		if (li->backsector && li->backsector != li->frontsector)
+			li->backsector->linecount++;
+	}
+
+	// allocate linebuffers for each sector
+	for (i = 0, sector = sectors; i < numsectors; i++, sector++)
+	{
+		if (sector->linecount == 0) // no lines found?
+		{
+			sector->lines = NULL;
+			CONS_Debug(DBG_SETUP, "P_GroupLines: sector %s has no lines\n", sizeu1(i));
+		}
+		else
+		{
+			sector->lines = Z_Calloc(sector->linecount * sizeof(line_t*), PU_LEVEL, NULL);
+
+			// zero the count, since we'll later use this to track how many we've recorded
+			sector->linecount = 0;
+		}
+	}
+
+	// iterate through lines, assigning them to sectors' linebuffers,
+	// and recalculate the counts in the process
+	for (i = 0, li = lines; i < numlines; i++, li++)
+	{
+		li->frontsector->lines[li->frontsector->linecount++] = li;
+
+		if (li->backsector && li->backsector != li->frontsector)
+			li->backsector->lines[li->backsector->linecount++] = li;
+	}
+
+	// set soundorg's position for each sector
+	for (i = 0, sector = sectors; i < numsectors; i++, sector++)
+	{
+		M_ClearBox(bbox);
+
+		if (sector->linecount != 0)
+		{
+			for (j = 0; j < sector->linecount; j++)
+			{
+				li = sector->lines[j];
+				M_AddToBox(bbox, li->v1->x, li->v1->y);
+				M_AddToBox(bbox, li->v2->x, li->v2->y);
+			}
+		}
+
+		// set the degenmobj_t to the middle of the bounding box
+		sector->soundorg.x = (((bbox[BOXRIGHT]>>FRACBITS) + (bbox[BOXLEFT]>>FRACBITS))/2)<<FRACBITS;
+		sector->soundorg.y = (((bbox[BOXTOP]>>FRACBITS) + (bbox[BOXBOTTOM]>>FRACBITS))/2)<<FRACBITS;
+		sector->soundorg.z = sector->floorheight; // default to sector's floor height
+	}
+}
+
+#ifdef _WII
+// The table of which sectors cannot see which others is the biggest lump
+// of a big level, 1.7 MB on map 40 and 3.4 MB on map 35: a quarter to half
+// a second of reading from the card, in a load that someone else's server
+// does not wait for. P_CheckSight (p_sight.c) looks at a bit of it now and
+// then. So in that kind of game it is read a page at a time: the page a
+// look falls on there and then, the others in the time the frames have
+// left (P_WiiLoadAheadSlice). What P_CheckSight sees is the same table.
+#define REJECTPAGE (32<<10)
+
+boolean wiirejectlate = false; // pages of it are still on the card
+
+static struct
+{
+	lumpnum_t lump;
+	size_t size, pages;
+	size_t left; // pages not read yet
+	size_t next; // where the reading in spare time goes on
+	UINT8 *have; // which ones are in
+	UINT32 asked; // pages read because they were looked at
+} wiireject;
+
+static void P_WiiRejectPage(size_t page)
+{
+	const size_t at = page * REJECTPAGE;
+	size_t count = wiireject.size - at;
+
+	if (count > REJECTPAGE)
+		count = REJECTPAGE;
+	if (W_ReadLumpHeader(wiireject.lump, rejectmatrix + at, count, at) != count)
+		I_Error("P_WiiRejectPage: the level's REJECT table could not be read");
+
+	wiireject.have[page] = 1;
+	if (!--wiireject.left)
+		wiirejectlate = false;
+}
+
+// A byte of the table, for P_CheckSight
+UINT8 P_WiiRejectByte(size_t i)
+{
+	if (wiirejectlate)
+	{
+		const size_t page = i / REJECTPAGE;
+
+		if (i >= wiireject.size)
+			return rejectmatrix[i]; // (not in the lump: as it ever was)
+		if (!wiireject.have[page])
+		{
+			wiireject.asked++;
+			P_WiiRejectPage(page);
+		}
+	}
+	return rejectmatrix[i];
+}
+
+// Reads pages while P_LoadAheadStep has time for them. Returns true when
+// the whole table is in.
+static boolean P_WiiRejectAhead(void)
+{
+	while (wiirejectlate)
+	{
+		while (wiireject.next < wiireject.pages && wiireject.have[wiireject.next])
+			wiireject.next++;
+		if (wiireject.next >= wiireject.pages)
+			break; // (cannot be: left would be 0)
+		if (!P_LoadAheadStep(AHEADSTEP_READ))
+			return false;
+		P_WiiRejectPage(wiireject.next);
+	}
+	return true;
+}
+
+// The table is asked for: if it may come later, makes room for it and
+// returns true.
+static boolean P_WiiRejectLater(lumpnum_t lumpnum, size_t count)
+{
+	wiirejectlate = false;
+	memset(&wiireject, 0, sizeof (wiireject));
+
+	if (!netgame || server || demo.playback || dedicated)
+		return false; // nobody is waiting for this console: all at once
+	if (count <= 2*REJECTPAGE || W_LumpIsCached(lumpnum))
+		return false;
+	// (a lump can be read from the middle if it lies in its file as it is)
+	if (wadfiles[WADFILENUM(lumpnum)]->lumpinfo[LUMPNUM(lumpnum)].compression != CM_NOCOMPRESSION)
+		return false;
+
+	wiireject.lump = lumpnum;
+	wiireject.size = count;
+	wiireject.pages = (count + REJECTPAGE - 1) / REJECTPAGE;
+	wiireject.left = wiireject.pages;
+	wiireject.have = Z_Calloc(wiireject.pages, PU_LEVEL, NULL);
+	rejectmatrix = Z_Malloc(count, PU_LEVEL, NULL);
+	wiirejectlate = true;
+	return true;
+}
+#endif
+
+//
+// P_LoadReject
+//
+// Detect if the REJECT lump is valid,
+// if not, rejectmatrix will be NULL
+static void P_LoadReject(lumpnum_t lumpnum)
+{
+	size_t count;
+	const char *lumpname = W_CheckNameForNum(lumpnum);
+
+	// Check if the lump exists, and if it's named "REJECT"
+	if (!lumpname || memcmp(lumpname, "REJECT\0\0", 8) != 0)
+	{
+		rejectmatrix = NULL;
+		CONS_Debug(DBG_SETUP, "P_LoadReject: No valid REJECT lump found\n");
+		return;
+	}
+
+	count = W_LumpLength(lumpnum);
+
+	if (!count) // zero length, someone probably used ZDBSP
+	{
+		rejectmatrix = NULL;
+		CONS_Debug(DBG_SETUP, "P_LoadReject: REJECT lump has size 0, will not be loaded\n");
+	}
+#ifdef _WII
+	else if (P_WiiRejectLater(lumpnum, count))
+		;
+#endif
+	else
+		rejectmatrix = W_CacheLumpNum(lumpnum, PU_LEVEL);
+}
+
+// PK3 version
+// -- Monster Iestyn 09/01/18
+static void P_LoadRawReject(UINT8 *data, size_t count, const char *lumpname)
+{
+	// Check if the lump is named "REJECT"
+	if (!lumpname || memcmp(lumpname, "REJECT\0\0", 8) != 0)
+	{
+		rejectmatrix = NULL;
+		CONS_Debug(DBG_SETUP, "P_LoadRawReject: No valid REJECT lump found\n");
+		return;
+	}
+
+	if (!count) // zero length, someone probably used ZDBSP
+	{
+		rejectmatrix = NULL;
+		CONS_Debug(DBG_SETUP, "P_LoadRawReject: REJECT lump has size 0, will not be loaded\n");
+	}
+	else
+	{
+		rejectmatrix = Z_Malloc(count, PU_LEVEL, NULL); // allocate memory for the reject matrix
+		M_Memcpy(rejectmatrix, data, count); // copy the data into it
+	}
+}
+
+#if 0
+static char *levellumps[] =
+{
+	"label",        // ML_LABEL,    A separator, name, MAPxx
+	"THINGS",       // ML_THINGS,   Enemies, items..
+	"LINEDEFS",     // ML_LINEDEFS, Linedefs, from editing
+	"SIDEDEFS",     // ML_SIDEDEFS, Sidedefs, from editing
+	"VERTEXES",     // ML_VERTEXES, Vertices, edited and BSP splits generated
+	"SEGS",         // ML_SEGS,     Linesegs, from linedefs split by BSP
+	"SSECTORS",     // ML_SSECTORS, Subsectors, list of linesegs
+	"NODES",        // ML_NODES,    BSP nodes
+	"SECTORS",      // ML_SECTORS,  Sectors, from editing
+	"REJECT",       // ML_REJECT,   LUT, sector-sector visibility
+};
+
+/** Checks a lump and returns whether it is a valid start-of-level marker.
+  *
+  * \param lumpnum Lump number to check.
+  * \return True if the lump is a valid level marker, false if not.
+  */
+static inline boolean P_CheckLevel(lumpnum_t lumpnum)
+{
+	UINT16 file, lump;
+	size_t i;
+
+	for (i = ML_THINGS; i <= ML_REJECT; i++)
+	{
+		file = WADFILENUM(lumpnum);
+		lump = LUMPNUM(lumpnum+1);
+		if (file > numwadfiles || lump < LUMPNUM(lumpnum) || lump > wadfiles[file]->numlumps ||
+			memcmp(wadfiles[file]->lumpinfo[lump].name, levellumps[i], 8) != 0)
+		return false;
+	}
+	return true; // all right
+}
+#endif
+
+/** Sets up a sky texture to use for the level.
+  * The sky texture is used instead of F_SKY1.
+  */
+void P_SetupLevelSky(INT32 skynum, boolean global)
+{
+	char skytexname[12];
+
+	sprintf(skytexname, "SKY%d", skynum);
+	skytexture = R_TextureNumForName(skytexname);
+	levelskynum = skynum;
+
+	// Global change
+	if (global)
+		globallevelskynum = levelskynum;
+
+	// Don't go beyond for dedicated servers
+	if (dedicated)
+		return;
+
+	// scale up the old skies, if needed
+	R_SetupSkyDraw();
+}
+
+static const char *maplumpname;
+lumpnum_t lastloadedmaplumpnum; // for comparative savegame
+
+//
+// P_LevelInitStuff
+//
+// Some player initialization for map start.
+//
+static void P_LevelInitStuff(void)
+{
+	INT32 i;
+
+	leveltime = 0;
+
+	memset(localaiming, 0, sizeof(localaiming));
+
+	// map object scale
+	mapobjectscale = mapheaderinfo[gamemap-1]->mobj_scale;
+
+	// special stage tokens, emeralds, and ring total
+	tokenbits = 0;
+	runemeraldmanager = false;
+	nummaprings = 0;
+	nummapboxes = 0;
+	numgotboxes = 0;
+
+	// emerald hunt
+	hunt1 = hunt2 = hunt3 = NULL;
+
+	// map time limit
+	if (mapheaderinfo[gamemap-1]->countdown)
+		countdowntimer = mapheaderinfo[gamemap-1]->countdown * TICRATE;
+	else
+		countdowntimer = 0;
+	countdowntimeup = false;
+
+	// clear ctf pointers
+	redflag = blueflag = NULL;
+	rflagpoint = bflagpoint = NULL;
+
+	// circuit, race and competition stuff
+	circuitmap = false;
+	numstarposts = 0;
+	totalrings = timeinmap = 0;
+
+	// special stage
+	stagefailed = false;
+	// Reset temporary record data
+	//memset(&ntemprecords, 0, sizeof(nightsdata_t));
+
+	// earthquake camera
+	memset(&quake,0,sizeof(struct quake));
+
+	// song credit init
+	memset(&cursongcredit,0,sizeof(struct cursongcredit));
+	cursongcredit.trans = NUMTRANSMAPS;
+
+	for (i = 0; i < MAXPLAYERS; i++)
+	{
+#if 0
+		if ((netgame || multiplayer) && (gametype == GT_COMPETITION || players[i].lives <= 0))
+		{
+			// In Co-Op, replenish a user's lives if they are depleted.
+			players[i].lives = cv_startinglives.value;
+		}
+#else
+		players[i].lives = 1; // SRB2Kart
+#endif
+
+		players[i].realtime = racecountdown = exitcountdown = 0;
+		curlap = bestlap = 0; // SRB2Kart
+
+		players[i].gotcontinue = false;
+
+		players[i].xtralife = players[i].deadtimer = players[i].numboxes = players[i].totalring = players[i].laps = 0;
+		players[i].health = 1;
+		players[i].aiming = 0;
+		players[i].pflags &= ~PF_TIMEOVER;
+
+		players[i].losstime = 0;
+		players[i].timeshit = 0;
+
+		players[i].marescore = players[i].lastmarescore = players[i].maxlink = 0;
+		players[i].startedtime = players[i].finishedtime = players[i].finishedrings = 0;
+		players[i].lastmare = players[i].marebegunat = 0;
+
+		// Don't show anything
+		players[i].textvar = players[i].texttimer = 0;
+
+		players[i].linkcount = players[i].linktimer = 0;
+		players[i].flyangle = players[i].anotherflyangle = 0;
+		players[i].nightstime = players[i].mare = 0;
+		P_SetTarget(&players[i].capsule, NULL);
+		players[i].drillmeter = 40*20;
+
+		players[i].exiting = 0;
+		P_ResetPlayer(&players[i]);
+
+		players[i].spectatorreentry = 0; // SRB2Kart 1.4
+
+		players[i].mo = NULL;
+
+		// we must unset axis details too
+		players[i].axis1 = players[i].axis2 = NULL;
+
+		// and this stupid flag as a result
+		players[i].pflags &= ~PF_TRANSFERTOCLOSEST;
+	}
+
+	// SRB2Kart: map load variables
+	if (modeattacking) // Just play it safe and set everything
+	{
+		gamespeed = 2;
+		franticitems = false;
+		comeback = true;
+	}
+	else
+	{
+		if (G_BattleGametype())
+			gamespeed = 0;
+		else
+			gamespeed = (UINT8)cv_kartspeed.value;
+		franticitems = (boolean)cv_kartfrantic.value;
+		comeback = (boolean)cv_kartcomeback.value;
+	}
+
+	for (i = 0; i < 4; i++)
+		battlewanted[i] = -1;
+}
+
+//
+// P_LoadThingsOnly
+//
+// "Reloads" a level, but only reloads all of the mobjs.
+//
+void P_LoadThingsOnly(void)
+{
+	// Search through all the thinkers.
+	mobj_t *mo;
+	thinker_t *think;
+
+	for (think = thinkercap.next; think != &thinkercap; think = think->next)
+	{
+		if (think->function.acp1 != (actionf_p1)P_MobjThinker)
+			continue; // not a mobj thinker
+
+		mo = (mobj_t *)think;
+
+		if (mo)
+			P_RemoveMobj(mo);
+	}
+
+	P_LevelInitStuff();
+
+#ifdef _WII
+	if (W_IsLumpWad(lastloadedmaplumpnum)) // welp it's a map wad in a pk3
+	{ // the THINGS lump alone, header in the WAD's byte order (W_WiiReadMapWad)
+		wiimapwad_t mw;
+
+		W_WiiReadMapWad(lastloadedmaplumpnum, 1u<<ML_THINGS, &mw);
+		P_PrepareRawThings(mw.data[ML_THINGS], mw.size[ML_THINGS]);
+		W_WiiFreeMapWad(&mw, -1);
+	}
+	else
+#endif
+	if (W_IsLumpWad(lastloadedmaplumpnum)) // welp it's a map wad in a pk3
+	{ // HACK: Open wad file rather quickly so we can use the things lump
+		UINT8 *wadData = W_CacheLumpNum(lastloadedmaplumpnum, PU_STATIC);
+		filelump_t *fileinfo = (filelump_t *)(wadData + ((wadinfo_t *)wadData)->infotableofs);
+		fileinfo += ML_THINGS; // we only need the THINGS lump
+		P_PrepareRawThings(wadData + fileinfo->filepos, fileinfo->size);
+		Z_Free(wadData); // we're done with this now
+	}
+	else // phew it's just a WAD
+		P_PrepareThings(lastloadedmaplumpnum + ML_THINGS);
+	P_LoadThings();
+
+	P_SpawnSecretItems(true);
+}
+
+/** Compute MD5 message digest for bytes read from memory source
+  *
+  * The resulting message digest number will be written into the 16 bytes
+  * beginning at RESBLOCK.
+  *
+  * \param filename path of file
+  * \param resblock resulting MD5 checksum
+  * \return 0 if MD5 checksum was made, and is at resblock, 1 if error was found
+  */
+static INT32 P_MakeBufferMD5(const char *buffer, size_t len, void *resblock)
+{
+#ifdef NOMD5
+	(void)buffer;
+	(void)len;
+	memset(resblock, 0x00, 16);
+	return 1;
+#else
+	tic_t t = I_GetTime();
+	CONS_Debug(DBG_SETUP, "Making MD5\n");
+	if (md5_buffer(buffer, len, resblock) == NULL)
+		return 1;
+	CONS_Debug(DBG_SETUP, "MD5 calc took %f seconds\n", (float)(I_GetTime() - t)/NEWTICRATE);
+	return 0;
+#endif
+}
+
+static void P_MakeMapMD5(lumpnum_t maplumpnum, void *dest)
+{
+	unsigned char linemd5[16];
+	unsigned char sectormd5[16];
+	unsigned char thingmd5[16];
+	unsigned char sidedefmd5[16];
+	unsigned char resmd5[16];
+	UINT8 i;
+
+	// Create a hash for the current map
+	// get the actual lumps!
+	UINT8 *datalines   = W_CacheLumpNum(maplumpnum + ML_LINEDEFS, PU_CACHE);
+	UINT8 *datasectors = W_CacheLumpNum(maplumpnum + ML_SECTORS, PU_CACHE);
+	UINT8 *datathings  = W_CacheLumpNum(maplumpnum + ML_THINGS, PU_CACHE);
+	UINT8 *datasides   = W_CacheLumpNum(maplumpnum + ML_SIDEDEFS, PU_CACHE);
+
+	P_MakeBufferMD5((char*)datalines,   W_LumpLength(maplumpnum + ML_LINEDEFS), linemd5);
+	P_MakeBufferMD5((char*)datasectors, W_LumpLength(maplumpnum + ML_SECTORS),  sectormd5);
+	P_MakeBufferMD5((char*)datathings,  W_LumpLength(maplumpnum + ML_THINGS),   thingmd5);
+	P_MakeBufferMD5((char*)datasides,   W_LumpLength(maplumpnum + ML_SIDEDEFS), sidedefmd5);
+
+#ifdef WIIFASTLOAD
+	// These four are what the level's tables are made from next, each read
+	// from the card again: 1.2 MB twice on the biggest levels. They stay
+	// cached for that; each table lets go of its lump when it is made.
+	if (W_IsLumpWad(maplumpnum))
+#endif
+	{
+	Z_Free(datalines);
+	Z_Free(datasectors);
+	Z_Free(datathings);
+	Z_Free(datasides);
+	}
+
+	for (i = 0; i < 16; i++)
+		resmd5[i] = (linemd5[i] + sectormd5[i] + thingmd5[i] + sidedefmd5[i]) & 0xFF;
+
+	M_Memcpy(dest, &resmd5, 16);
+}
+
+static void P_RunLevelScript(const char *scriptname)
+{
+	if (!(mapheaderinfo[gamemap-1]->levelflags & LF_SCRIPTISFILE))
+	{
+		lumpnum_t lumpnum;
+		char newname[9];
+
+		strncpy(newname, scriptname, 8);
+
+		newname[8] = '\0';
+
+		lumpnum = W_CheckNumForName(newname);
+
+		if (lumpnum == LUMPERROR || W_LumpLength(lumpnum) == 0)
+		{
+			CONS_Debug(DBG_SETUP, "SOC Error: script lump %s not found/not valid.\n", newname);
+			return;
+		}
+
+		COM_BufInsertText(W_CacheLumpNum(lumpnum, PU_CACHE));
+	}
+	else
+	{
+		COM_BufAddText(va("exec %s\n", scriptname));
+	}
+	COM_BufExecute(); // Run it!
+}
+
+static void P_ForceCharacter(const char *forcecharskin)
+{
+	if (netgame)
+	{
+		char skincmd[33];
+		if (splitscreen)
+		{
+			sprintf(skincmd, "skin2 %s\n", forcecharskin);
+			CV_Set(&cv_skin2, forcecharskin);
+			if (splitscreen > 1)
+			{
+				sprintf(skincmd, "skin3 %s\n", forcecharskin);
+				CV_Set(&cv_skin3, forcecharskin);
+				if (splitscreen > 2)
+				{
+					sprintf(skincmd, "skin4 %s\n", forcecharskin);
+					CV_Set(&cv_skin4, forcecharskin);
+				}
+			}
+		}
+
+		sprintf(skincmd, "skin %s\n", forcecharskin);
+		COM_BufAddText(skincmd);
+	}
+	else
+	{
+		if (splitscreen)
+		{
+			SetPlayerSkin(displayplayers[1], forcecharskin);
+			if ((unsigned)cv_playercolor2.value != skins[players[displayplayers[1]].skin].prefcolor && !modeattacking)
+			{
+				CV_StealthSetValue(&cv_playercolor2, skins[players[displayplayers[1]].skin].prefcolor);
+				players[displayplayers[1]].skincolor = skins[players[displayplayers[1]].skin].prefcolor;
+			}
+
+			if (splitscreen > 1)
+			{
+				SetPlayerSkin(displayplayers[2], forcecharskin);
+				if ((unsigned)cv_playercolor3.value != skins[players[displayplayers[2]].skin].prefcolor && !modeattacking)
+				{
+					CV_StealthSetValue(&cv_playercolor3, skins[players[displayplayers[2]].skin].prefcolor);
+					players[displayplayers[2]].skincolor = skins[players[displayplayers[2]].skin].prefcolor;
+				}
+
+				if (splitscreen > 2)
+				{
+					SetPlayerSkin(displayplayers[3], forcecharskin);
+					if ((unsigned)cv_playercolor4.value != skins[players[displayplayers[3]].skin].prefcolor && !modeattacking)
+					{
+						CV_StealthSetValue(&cv_playercolor4, skins[players[displayplayers[3]].skin].prefcolor);
+						players[displayplayers[3]].skincolor = skins[players[displayplayers[3]].skin].prefcolor;
+					}
+				}
+			}
+		}
+
+		SetPlayerSkin(consoleplayer, forcecharskin);
+		// normal player colors in single player
+		if ((unsigned)cv_playercolor.value != skins[players[consoleplayer].skin].prefcolor && !modeattacking)
+		{
+			CV_StealthSetValue(&cv_playercolor, skins[players[consoleplayer].skin].prefcolor);
+			players[consoleplayer].skincolor = skins[players[consoleplayer].skin].prefcolor;
+		}
+	}
+}
+
+static void P_LoadRecordGhosts(void)
+{
+	// see also m_menu.c's Nextmap_OnChange
+	const size_t glen = strlen(srb2home)+1+strlen("replay")+1+strlen(timeattackfolder)+1+strlen("MAPXX")+1;
+	char *gpath = malloc(glen);
+	INT32 i;
+
+	if (!gpath)
+		return;
+
+	sprintf(gpath,"%s"PATHSEP"replay"PATHSEP"%s"PATHSEP"%s", srb2home, timeattackfolder, G_BuildMapName(gamemap));
+
+	// Best Time ghost
+	if (cv_ghost_besttime.value)
+	{
+		for (i = 0; i < numskins; ++i)
+		{
+			if (cv_ghost_besttime.value == 1 && players[consoleplayer].skin != i)
+				continue;
+
+			if (FIL_FileExists(va("%s-%s-time-best.lmp", gpath, skins[i].name)))
+				G_AddGhost(va("%s-%s-time-best.lmp", gpath, skins[i].name));
+		}
+	}
+
+	// Best Lap ghost
+	if (cv_ghost_bestlap.value)
+	{
+		for (i = 0; i < numskins; ++i)
+		{
+			if (cv_ghost_bestlap.value == 1 && players[consoleplayer].skin != i)
+				continue;
+
+			if (FIL_FileExists(va("%s-%s-lap-best.lmp", gpath, skins[i].name)))
+				G_AddGhost(va("%s-%s-lap-best.lmp", gpath, skins[i].name));
+		}
+	}
+
+	// Last ghost
+	if (cv_ghost_last.value)
+	{
+		for (i = 0; i < numskins; ++i)
+		{
+			if (cv_ghost_last.value == 1 && players[consoleplayer].skin != i)
+				continue;
+
+			if (FIL_FileExists(va("%s-%s-last.lmp", gpath, skins[i].name)))
+				G_AddGhost(va("%s-%s-last.lmp", gpath, skins[i].name));
+		}
+	}
+
+	// Guest ghost
+	if (cv_ghost_guest.value && FIL_FileExists(va("%s-guest.lmp", gpath)))
+		G_AddGhost(va("%s-guest.lmp", gpath));
+
+	// Staff Attack ghosts
+	if (cv_ghost_staff.value)
+	{
+		lumpnum_t l;
+		UINT8 j = 1;
+		while (j <= 99 && (l = W_CheckNumForName(va("%sS%02u",G_BuildMapName(gamemap),j))) != LUMPERROR)
+		{
+			G_AddGhost(va("%sS%02u",G_BuildMapName(gamemap),j));
+			j++;
+		}
+	}
+
+	free(gpath);
+}
+
+/*static void P_LoadNightsGhosts(void)
+{
+	const size_t glen = strlen(srb2home)+1+strlen("replay")+1+strlen(timeattackfolder)+1+strlen("MAPXX")+1;
+	char *gpath = malloc(glen);
+
+	if (!gpath)
+		return;
+
+	sprintf(gpath,"%s"PATHSEP"replay"PATHSEP"%s"PATHSEP"%s", srb2home, timeattackfolder, G_BuildMapName(gamemap));
+
+	// Best Score ghost
+	if (cv_ghost_bestscore.value && FIL_FileExists(va("%s-score-best.lmp", gpath)))
+			G_AddGhost(va("%s-score-best.lmp", gpath));
+
+	// Best Time ghost
+	if (cv_ghost_besttime.value && FIL_FileExists(va("%s-time-best.lmp", gpath)))
+			G_AddGhost(va("%s-time-best.lmp", gpath));
+
+	// Last ghost
+	if (cv_ghost_last.value && FIL_FileExists(va("%s-last.lmp", gpath)))
+		G_AddGhost(va("%s-last.lmp", gpath));
+
+	// Guest ghost
+	if (cv_ghost_guest.value && FIL_FileExists(va("%s-guest.lmp", gpath)))
+		G_AddGhost(va("%s-guest.lmp", gpath));
+
+	// Staff Attack ghosts
+	if (cv_ghost_staff.value)
+	{
+		lumpnum_t l;
+		UINT8 i = 1;
+		while (i <= 99 && (l = W_CheckNumForName(va("%sS%02u",G_BuildMapName(gamemap),i))) != LUMPERROR)
+		{
+			G_AddGhost(va("%sS%02u",G_BuildMapName(gamemap),i));
+			i++;
+		}
+	}
+
+	free(gpath);
+}*/
+
+static void P_SetupCamera(UINT8 pnum, camera_t *cam)
+{
+	if (players[pnum].mo && (server || addedtogame))
+	{
+		cam->x = players[pnum].mo->x;
+		cam->y = players[pnum].mo->y;
+		cam->z = players[pnum].mo->z;
+		cam->angle = players[pnum].mo->angle;
+		cam->subsector = R_PointInSubsector(cam->x, cam->y); // make sure camera has a subsector set -- Monster Iestyn (12/11/18)
+	}
+	else
+	{
+		mapthing_t *thing;
+
+		switch (gametype)
+		{
+		case GT_MATCH:
+		case GT_TAG:
+			thing = deathmatchstarts[0];
+			break;
+
+		default:
+			thing = playerstarts[0];
+			break;
+		}
+
+		if (!thing)
+			return; // we can't do jack shit
+
+		cam->x = thing->x;
+		cam->y = thing->y;
+		cam->z = thing->z;
+		cam->angle = FixedAngle((fixed_t)thing->angle << FRACBITS);
+		cam->subsector = R_PointInSubsector(cam->x, cam->y); // make sure camera has a subsector set -- Monster Iestyn (12/11/18)
+	}
+}
+
+static boolean P_CanSave(void)
+{
+#if 0
+	// Saving is completely ignored under these conditions:
+	if ((cursaveslot < 0) // Playing without saving
+		|| (modifiedgame && !savemoddata) // Game is modified
+		|| (netgame || multiplayer) // Not in single-player
+		|| (demo.playback || demo.recording || metalrecording) // Currently in demo
+		|| (players[consoleplayer].lives <= 0) // Completely dead
+		|| (modeattacking || ultimatemode || G_IsSpecialStage(gamemap))) // Specialized instances
+		return false;
+
+	if (mapheaderinfo[gamemap-1]->saveoverride == SAVE_ALWAYS)
+		return true; // Saving should ALWAYS happen!
+	else if (mapheaderinfo[gamemap-1]->saveoverride == SAVE_NEVER)
+		return false; // Saving should NEVER happen!
+
+	// Default condition: In a non-hidden map, at the beginning of a zone or on a completed save-file, and not on save reload.
+	return (!(mapheaderinfo[gamemap-1]->menuflags & LF2_HIDEINMENU)
+			&& (mapheaderinfo[gamemap-1]->actnum < 2 || gamecomplete)
+			&& (gamemap != lastmapsaved));
+#else
+	return false; // SRB2Kart: no SP, no saving.
+#endif
+}
+
+#ifdef _WII
+#include <unistd.h> // fsync
+
+// when the level being left was let go of
+static precise_t wiiloadstart;
+
+// Milliseconds since then
+static UINT32 P_WiiLoadTime(void)
+{
+	return (UINT32)(((UINT64)(I_GetPreciseTime() - wiiloadstart) * 1000) / I_GetPrecisePrecision());
+}
+
+// A net game's server does not wait for a console that is still loading: it
+// goes on with the race, and the tics missed are run in a hurry afterwards.
+// It kicks whoever is 437 tics behind, twelve and a half seconds, and with
+// others in the game whoever has been behind for maxdelaytimeout, ten seconds
+// unless it was changed (PingUpdate in d_clisrv.c). And the race starts
+// starttime tics after the level did, under seven seconds: a load that takes
+// as long as that comes out of it with the countdown over. So when someone
+// else is the server, reading ahead stops this long after the load began.
+// What is left is read a little in each frame afterwards
+// (P_WiiLoadAheadSlice), and what is asked for before its turn has come is
+// loaded when it is needed, as everything is on a PC.
+#define NETLOADAHEADTIME (3*1000)
+
+// Joining a race that is already under way there is no countdown to be in
+// time for, and nothing to read ahead in either: the kart is on the track
+// as soon as the load is over. That load gets this long. (A server kicks
+// nobody for it: loads cut at this were what the port did at first.)
+#define NETLOADAHEADJOINTIME (7*1000)
+
+// The level's own walls and floors get at least this long, whatever
+// NETLOADAHEADTIME says (see P_LoadAheadInTimeOwn): the biggest level takes
+// 3.4 s before its first texture, and a first picture with none of them
+// made stands still for a second making them. They are made nearest first
+// (hardware/hw_cache.c), so this much is the start line and what is seen
+// from it. (The thirtieth build gave them up to 6 s after the load began.
+// Its second online race loaded for 5.8 s and came out of that with the
+// countdown all but over: the race starts 6.7 s after the level does.)
+#define NETLOADAHEADOWNLEAST 700
+
+// That is done in the time a frame has left when the game has been run and
+// drawn, the time it would sleep until the next one is due, and the frames
+// come as evenly as they do with nothing to load. It stops this long before
+// the frame is due, in milliseconds: a step in hand.
+#define NETLOADAHEADMARGIN 1
+
+// With this console only watching, and in the race for the main loop that
+// draws a picture for every field (anyway, P_WiiLoadAheadSlice), a frame
+// that has less than this left, or none, is given this much all the same
+// and comes that late: a level too heavy to leave anything would start
+// with nothing read ahead otherwise. Since the forty-eighth build the
+// countdown's frames are not: they only give what they have left.
+#define NETLOADAHEADLEAST 4
+
+// A sound is decoded in pieces of a millisecond or so, one after the other
+// until the time is up. The other steps cannot be cut up: making a texture,
+// reading a sound's lump from the card, setting up its decoder. One of
+// those is only started with as much time left as the last ones of its
+// kind took, and waits for a frame that has it otherwise, asking for a
+// sixteenth less with each: where no frame has that much it gets its turn
+// in the end, every half second or so, and that frame comes late by the
+// rest. What they are taken to need to begin with, in milliseconds, and
+// at most.
+// (A texture used to be one step with the reading of its pictures in it:
+// up to 68 ms for one wall on MAP33 in the thirty-sixth build, nearly all of
+// it waiting for the card, and the frame it was in came that much late.
+// Its pictures are now read one to a step first, hardware/hw_cache.c.)
+// (And in the thirty-seventh build's MAP58 one picture of 268 KB was a step
+// of 45 to 75 ms, and putting one 512 x 512 wall together 153 ms. A big
+// picture or floor is read a piece to a step since, a big texture put
+// together a band of its columns to a step, and handed to GX in one of its
+// own; each of those kinds has its own figure.)
+#define NETLOADAHEADWHOLE 2
+#define NETLOADAHEADREAD 6
+#define NETLOADAHEADOPEN 10
+#define NETLOADAHEADPATCH 4
+#define NETLOADAHEADLUMPPIECE 3
+#define NETLOADAHEADBAND 3
+#define NETLOADAHEADUPLOAD 6
+#define NETLOADAHEADMUSIC 3
+#define NETLOADAHEADNEEDMAX 16
+
+static boolean wiiaheadlimited; // reading ahead has to stop at some time
+static precise_t wiiaheaduntil; // and that is when
+static precise_t wiiownuntil; // the level's own textures have until then at least
+static boolean wiiaheadslice; // it is being done in the middle of a level
+static boolean wiiaheadcalm; // and in a countdown's frame, which only gets what it has left
+static boolean wiiaheadforce; // one piece of the level's music goes in this frame whatever time it has
+static precise_t wiiaheadend; // when all of that frame's time for it is over
+static boolean wiiaheadmore; // a level has started with things left to read ahead
+static boolean wiiaheadtextures, wiiaheadsounds; // those are all done
+static boolean wiiaheadmusic, wiiaheadendings; // and so are the level's music, and what is played at its end
+static boolean wiiaheadforpicture; // only what the level's first picture needs (P_WiiLoadAheadForPicture)
+static boolean wiiaheadwanted; // sounds that were asked for and not there are waiting to be made (s_sound.c)
+static boolean wiiloadcut;
+static boolean wiiaheadlatejoin; // the level being loaded is a race under way
+static UINT32 wiiaheadcap; // how long the load that was cut had, ms
+
+// what a step that cannot be cut up is taken to need, from the last ones of
+// its kind (kept from one level to the next)
+static precise_t wiistepneeds[NUMAHEADSTEPS];
+
+// How the reading ahead in the middle of a level went, for the log
+static struct
+{
+	boolean under; // a step is under way
+	aheadstep_t step;
+	precise_t since;
+
+	UINT32 steps[NUMAHEADSTEPS];
+	precise_t longest[NUMAHEADSTEPS];
+	UINT32 putoff; // times a step had to wait for a frame with more time
+	UINT32 frames, late; // frames it was done in, and those that ended after they were due
+	UINT32 calmframes, calmlate; // those of them in the countdown
+	precise_t spent, worst;
+	UINT32 forced; // pieces of the level's music given a frame that had no time for them
+	tic_t musicin; // when the last of it was in (0: it was not read here)
+} wiisliced;
+
+static precise_t P_WiiMilliseconds(UINT32 ms)
+{
+	return (precise_t)(((UINT64)ms * I_GetPrecisePrecision()) / 1000);
+}
+
+static UINT32 P_WiiMicroseconds(precise_t time)
+{
+	return (UINT32)((time * 1000000) / I_GetPrecisePrecision());
+}
+
+// Milliseconds since then, for the log
+UINT32 P_WiiMsSince(precise_t since)
+{
+	return P_WiiMicroseconds(I_GetPreciseTime() - since) / 1000;
+}
+
+// The step that was under way is over
+static void P_WiiStepOver(precise_t now)
+{
+	const aheadstep_t step = wiisliced.step;
+	const precise_t took = now - wiisliced.since;
+
+	if (!wiisliced.under)
+		return;
+	wiisliced.under = false;
+
+	wiisliced.steps[step]++;
+	if (took > wiisliced.longest[step])
+		wiisliced.longest[step] = took;
+
+	if (step != AHEADSTEP_PIECE)
+	{
+		const precise_t most = P_WiiMilliseconds(NETLOADAHEADNEEDMAX);
+		precise_t *needs = &wiistepneeds[step];
+
+		// up at once, down slowly
+		if (took > *needs)
+			*needs = took;
+		else
+			*needs -= (*needs - took)/4;
+		if (*needs > most)
+			*needs = most;
+	}
+}
+
+// Asked before each step of reading ahead: is there time for it? Tells the
+// other side of a net game that this one is still there, too.
+boolean P_LoadAheadStep(aheadstep_t step)
+{
+	precise_t now;
+	INT64 left;
+
+	if (!wiiaheadslice)
+	{
+		// a level is being loaded, and everyone waits
+		NetLoadingKeepAlive();
+
+		if (!wiiaheadlimited)
+			return true;
+		if ((INT64)(wiiaheaduntil - I_GetPreciseTime()) > 0)
+			return true;
+
+		wiiloadcut = true;
+		return false;
+	}
+
+	now = I_GetPreciseTime();
+	// (a texture's step that turns out to begin with reading its pictures
+	// was not the making of one: that gets a step of its own after them,
+	// and only those say what making one takes)
+	// (nor one that turns out to be a big texture's: its bands, the reading of
+	// a big picture and the handing to GX each say what they took)
+	if ((step == AHEADSTEP_PATCH || step == AHEADSTEP_LUMPPIECE || step == AHEADSTEP_BAND || step == AHEADSTEP_UPLOAD)
+		&& wiisliced.under && wiisliced.step == AHEADSTEP_WHOLE)
+		wiisliced.under = false;
+	P_WiiStepOver(now);
+
+	// The level's music running late for the start (S_MusicAheadBehind):
+	// its next piece goes in this frame, time or not, once.
+	if (step == AHEADSTEP_MUSIC && wiiaheadforce)
+	{
+		wiiaheadforce = false;
+		wiisliced.forced++;
+		wiisliced.under = true;
+		wiisliced.step = step;
+		wiisliced.since = now;
+		return true;
+	}
+
+	if ((INT64)(wiiaheaduntil - now) <= 0)
+		return false;
+
+	left = (INT64)(wiiaheadend - now);
+	if (step != AHEADSTEP_PIECE && left < (INT64)wiistepneeds[step])
+	{
+		// (not in the countdown: a step is not given its turn there in
+		// a frame that has not got the time for it, P_WiiLoadAheadSlice)
+		if (!wiiaheadcalm)
+			wiistepneeds[step] -= wiistepneeds[step]/16;
+		// (the textures end every frame's share this way, that is not waiting)
+		if (step != AHEADSTEP_WHOLE)
+			wiisliced.putoff++;
+		return false;
+	}
+
+	wiisliced.under = true;
+	wiisliced.step = step;
+	wiisliced.since = now;
+	return true;
+}
+
+boolean P_LoadAheadInTime(void)
+{
+	return P_LoadAheadStep(AHEADSTEP_WHOLE);
+}
+
+// The same for one of the level's own walls, floors and sprites. Those are
+// in its first picture: what the load does not make of them is made there,
+// with the game standing still just the same (close to a second on the
+// two levels of the twenty-ninth build's log that had loaded none), and the
+// rest one by one as the first lap comes to it. So a load that everyone
+// does not wait for gives these NETLOADAHEADOWNLEAST at the least, and only
+// the list and the sounds stop at NETLOADAHEADTIME whatever was done.
+boolean P_LoadAheadInTimeOwn(void)
+{
+	if (!wiiaheadslice && wiiaheadlimited)
+	{
+		const precise_t now = I_GetPreciseTime();
+
+		NetLoadingKeepAlive();
+
+		if ((INT64)(wiiaheaduntil - now) > 0 || (INT64)(wiiownuntil - now) > 0)
+			return true;
+
+		wiiloadcut = true;
+		return false;
+	}
+	return P_LoadAheadStep(AHEADSTEP_WHOLE);
+}
+
+// Is the level still being loaded (everything stands still for it), or is
+// this a frame of it giving its spare time?
+boolean P_LoadAheadWholeLoad(void)
+{
+	return !wiiaheadslice;
+}
+
+// What reading ahead leaves free in the heap, for what a race still asks
+// for. That was 8 MB while the textures made in the race came out of the
+// heap as well; with memory of their own (hardware/r_gx.c) the heap is that
+// much smaller, and what a race asks of it is too. With what a level
+// allocates out of it as well (z_zone.c), the heap is left with the music,
+// the replay being recorded and the sounds that their own memory has no
+// room for.
+UINT32 P_LoadAheadKeepFree(void)
+{
+	// (at the menus a join is next: the files it adds, their lump lists and
+	// characters, the server's game state and the level's music)
+	if (P_WiiAtMenus())
+		return 4<<20;
+	if (Z_WiiLevelMemory())
+		return 3<<20;
+#ifdef HWRENDER
+	if (rendermode == render_opengl && GXDrv_TexturePool(NULL, NULL, NULL))
+		return 4<<20;
+#endif
+	return 8<<20;
+}
+
+static void P_WiiStepNeedsBegin(void)
+{
+	if (!wiistepneeds[AHEADSTEP_READ])
+	{
+		wiistepneeds[AHEADSTEP_WHOLE] = P_WiiMilliseconds(NETLOADAHEADWHOLE);
+		wiistepneeds[AHEADSTEP_READ] = P_WiiMilliseconds(NETLOADAHEADREAD);
+		wiistepneeds[AHEADSTEP_OPEN] = P_WiiMilliseconds(NETLOADAHEADOPEN);
+	}
+	if (!wiistepneeds[AHEADSTEP_PATCH])
+		wiistepneeds[AHEADSTEP_PATCH] = P_WiiMilliseconds(NETLOADAHEADPATCH);
+	if (!wiistepneeds[AHEADSTEP_LUMPPIECE])
+	{
+		wiistepneeds[AHEADSTEP_LUMPPIECE] = P_WiiMilliseconds(NETLOADAHEADLUMPPIECE);
+		wiistepneeds[AHEADSTEP_BAND] = P_WiiMilliseconds(NETLOADAHEADBAND);
+		wiistepneeds[AHEADSTEP_UPLOAD] = P_WiiMilliseconds(NETLOADAHEADUPLOAD);
+	}
+	if (!wiistepneeds[AHEADSTEP_MUSIC])
+		wiistepneeds[AHEADSTEP_MUSIC] = P_WiiMilliseconds(NETLOADAHEADMUSIC);
+}
+
+// A level starts with things left to read ahead
+static void P_WiiLoadAheadLeft(boolean textures, boolean sounds, boolean music)
+{
+	wiiaheadtextures = textures;
+	wiiaheadsounds = sounds;
+	wiiaheadmusic = wiiaheadendings = music;
+	wiiaheadmore = !(textures && sounds && music) || wiirejectlate;
+
+	memset(&wiisliced, 0, sizeof (wiisliced));
+	P_WiiStepNeedsBegin();
+}
+
+// A sound that is asked for in a level and is not in memory need not be
+// loaded there and then, holding up the tic that asks for it, while
+// P_WiiLoadAheadSlice is being called: any level, a net game's or not. It
+// is left out that once (S_WantSfxLater in s_sound.c) and made a few frames
+// later, in the time they have left. The same on the results and the vote
+// after a race, whose sounds are heard nowhere else.
+boolean P_WiiLoadsLater(void)
+{
+	return (gamestate == GS_LEVEL || gamestate == GS_INTERMISSION || gamestate == GS_VOTING)
+		&& !levelloading && !singletics && !dedicated;
+}
+
+void P_WiiLoadWanted(void)
+{
+	wiiaheadwanted = true;
+}
+
+static void P_WiiLoadAheadReport(void)
+{
+#define MS(time) (unsigned)(P_WiiMicroseconds(time)/1000), (unsigned)((P_WiiMicroseconds(time)%1000)/100)
+	I_OutputMsg("Net game: it was done in %u frames and took %u ms of them; %u frames were held up by it, the longest by %u.%u ms; in the countdown %u frames, %u of them held up\n",
+		(unsigned)wiisliced.frames, (unsigned)(P_WiiMicroseconds(wiisliced.spent)/1000),
+		(unsigned)wiisliced.late, MS(wiisliced.worst), (unsigned)wiisliced.calmframes, (unsigned)wiisliced.calmlate);
+	I_OutputMsg("Net game: its longest steps: %u.%u ms for a texture (of %u), %u.%u ms reading a texture's picture from the card (of %u), "
+		"%u.%u ms reading a sound from the card (of %u), "
+		"%u.%u ms setting up its decoder (of %u), %u.%u ms for a piece of it (of %u); "
+		"a step waited %u times for a frame with more time\n",
+		MS(wiisliced.longest[AHEADSTEP_WHOLE]), (unsigned)wiisliced.steps[AHEADSTEP_WHOLE],
+		MS(wiisliced.longest[AHEADSTEP_PATCH]), (unsigned)wiisliced.steps[AHEADSTEP_PATCH],
+		MS(wiisliced.longest[AHEADSTEP_READ]), (unsigned)wiisliced.steps[AHEADSTEP_READ],
+		MS(wiisliced.longest[AHEADSTEP_OPEN]), (unsigned)wiisliced.steps[AHEADSTEP_OPEN],
+		MS(wiisliced.longest[AHEADSTEP_PIECE]), (unsigned)wiisliced.steps[AHEADSTEP_PIECE],
+		(unsigned)wiisliced.putoff);
+	I_OutputMsg("Net game: and for what is big: %u.%u ms reading a piece of a picture or floor (of %u), "
+		"%u.%u ms putting a band of a texture together (of %u), %u.%u ms handing one to GX (of %u)\n",
+		MS(wiisliced.longest[AHEADSTEP_LUMPPIECE]), (unsigned)wiisliced.steps[AHEADSTEP_LUMPPIECE],
+		MS(wiisliced.longest[AHEADSTEP_BAND]), (unsigned)wiisliced.steps[AHEADSTEP_BAND],
+		MS(wiisliced.longest[AHEADSTEP_UPLOAD]), (unsigned)wiisliced.steps[AHEADSTEP_UPLOAD]);
+	if (wiisliced.steps[AHEADSTEP_MUSIC] || wiisliced.musicin)
+	{
+		if (wiisliced.musicin)
+			I_OutputMsg("Net game: the level's music was all in %u tics into the level (it is asked for at %u); ",
+				(unsigned)wiisliced.musicin, (unsigned)(starttime + TICRATE/2));
+		else
+			I_OutputMsg("Net game: the level's music was not all in when it was asked for; ");
+		I_OutputMsg("music was read in %u pieces, the longest %u.%u ms, %u of them in a frame that had no time for one (the music was behind)\n",
+			(unsigned)wiisliced.steps[AHEADSTEP_MUSIC], MS(wiisliced.longest[AHEADSTEP_MUSIC]), (unsigned)wiisliced.forced);
+	}
+	if (wiireject.pages)
+		I_OutputMsg("Net game: of the REJECT table's %u pages %u were read the moment they were looked at, the rest in spare time\n",
+			(unsigned)wiireject.pages, (unsigned)wiireject.asked);
+#undef MS
+}
+
+// The level about to be loaded comes out of a server's game state, and this
+// is what its clock will be set to (p_saveg.c)
+void P_WiiLoadIntoLevelTime(tic_t time)
+{
+	wiiaheadlatejoin = (time >= starttime);
+}
+
+// Once in every frame, when the game has been run and drawn; due is when
+// the frame's time is over, for a frame that has one. A net game's level
+// has started with things still to be read ahead: each frame reads a few
+// more in the time it has left, until there are none. Up to the end of the
+// countdown nobody goes anywhere, and someone who is only watching has
+// nothing to lose either: those frames may come a little late for it. In
+// the race they may not. (Until the twentieth build this stopped when the
+// countdown did. Joining a race under way then meant none of it at all,
+// and twelve megabytes of textures made one by one while driving.)
+// Returns whether it did anything.
+//
+// anyway: a frame with nothing left gets its NETLOADAHEADLEAST in the race
+// too. That is for the main loop that draws a picture for every field of the
+// TV (d_main.c): on a heavy level its frames have nothing left for as long
+// as the level lasts, and everything not read ahead would be made the moment
+// it is first seen, as in the twentieth build. A picture that comes late
+// there stays for two fields once, which is a thirtieth of a second.
+static boolean P_WiiLoadAheadMenus(precise_t due, boolean hasdue);
+
+boolean P_WiiLoadAheadSlice(precise_t due, boolean hasdue, boolean anyway)
+{
+	boolean go = false, waiting = false, wanted = false, ending = false, musicbehind = false;
+
+	// (the intro, the title screen and the menus read the list ahead)
+	if (P_WiiAtMenus())
+		return P_WiiLoadAheadMenus(due, hasdue);
+
+	// What the end of the race will play for this console, in its last
+	// lap (s_sound.c): read whole as the kart crossed the line otherwise,
+	// a frame of 120-150 ms once the heap was too short for the endings to
+	// be read with the rest. Not while anything else is read ahead.
+	if (!wiiaheadmore && gamestate == GS_LEVEL && !levelloading && !demo.playback && P_WiiLoadsLater())
+		ending = S_EndingAheadWanted();
+
+	if (!wiiaheadmore && !wiiaheadwanted && !ending)
+		return false;
+
+	if (wiiaheadmore && gamestate == GS_LEVEL && !levelloading && netgame && !demo.playback)
+	{
+		go = true;
+		waiting = (leveltime < starttime
+			|| (playeringame[consoleplayer] && players[consoleplayer].spectator));
+		// The level's music has to be in by the time it is asked for. In
+		// the sixty-fourth build's log it was not on three levels of five:
+		// a countdown's frame had a few milliseconds left over, a piece of
+		// the music was taken to need more than that, and the race began
+		// with the rest of it read from the card in one frame (588 ms on
+		// MAPBY, 3.1 MB). Running late, it gets a piece in every frame,
+		// and those frames may come a few milliseconds late.
+		musicbehind = !wiiaheadforpicture && !wiiaheadmusic && S_MusicAheadBehind();
+	}
+
+	// Sounds that were asked for and were not there (s_sound.c). The level
+	// they were asked for in may be over: the next one starts without them.
+	if (wiiaheadwanted)
+	{
+		wanted = P_WiiLoadsLater();
+		wiiaheadwanted = wanted;
+	}
+
+	if (go || wanted || ending)
+	{
+		const precise_t least = P_WiiMilliseconds(NETLOADAHEADLEAST);
+		const precise_t start = I_GetPreciseTime();
+		precise_t now;
+		// The countdown's frames are not made late by this any more: only
+		// what each one has left is used, and a step that needs more than
+		// that waits for one that has it, however long (P_LoadAheadStep).
+		// Until the forty-eighth build they were given NETLOADAHEADLEAST
+		// all the same and a step had its turn every half second or so
+		// anyway: on Chao Circuit (MAP42), whose start line takes 14 ms to
+		// draw, 399 of the first 705 frames came late, by up to 24 ms, and
+		// the countdown ran at 52-58 a second. What is not done by the race
+		// is done in it, as before. Not for someone only watching.
+		const boolean calm = go && !wiiaheadforpicture && leveltime < starttime
+			&& !(playeringame[consoleplayer] && players[consoleplayer].spectator);
+
+		wiiaheadend = due - P_WiiMilliseconds(NETLOADAHEADMARGIN);
+		if (!hasdue || (INT64)(wiiaheadend - start) < (INT64)least)
+		{
+			if (calm)
+			{
+				if (!hasdue || (INT64)(wiiaheadend - start) <= 0)
+				{
+					if (!musicbehind)
+						return false; // nothing left in this one
+					wiiaheadend = start; // (only the music's piece, below)
+				}
+			}
+			else
+			{
+				if (!waiting && !anyway && !musicbehind)
+					return false; // this frame has nothing left, the next one may
+				wiiaheadend = start + least;
+			}
+		}
+
+		P_WiiStepNeedsBegin();
+		wiiaheadlimited = wiiaheadslice = true;
+		wiiaheadcalm = calm;
+		wiiaheadforce = musicbehind;
+
+		// Those before anything that only may be asked for. While one of
+		// them is under way the sounds of the list wait: there is one
+		// decoder for both, and each would undo what the other had begun.
+		wiiaheaduntil = wiiaheadend;
+		if (wanted && S_LoadWantedSfx())
+			wiiaheadwanted = wanted = false;
+		if (ending && !go)
+			S_EndingAheadStep();
+
+		if (go && wiiaheadforpicture)
+		{
+			// (between the lots of tics a level's start is caught up with:
+			// its walls, floors and sprites, and nothing else)
+#ifdef HWRENDER
+			if (!wiiaheadtextures && rendermode == render_opengl && !HWR_PrecacheOwnDone())
+				wiiaheadtextures = HWR_PrecacheLevel();
+#endif
+		}
+		else if (go)
+		{
+			// The level's music before anything: it is asked for half a
+			// second after the race starts, whatever else is there by then.
+			// (What is played at the end of the race comes last of all.)
+			if (!wiiaheadmusic)
+			{
+				wiiaheadmusic = S_MusicAheadStep(false);
+				if (wiiaheadmusic)
+					wiisliced.musicin = leveltime;
+			}
+
+#ifdef HWRENDER
+			// The level's own walls and floors before anything else: the
+			// kart is on its way to them (nearest first, hw_cache.c)
+			if (wiiaheadmusic && !wiiaheadtextures && rendermode == render_opengl && !HWR_PrecacheOwnDone())
+				wiiaheadtextures = HWR_PrecacheLevel();
+#endif
+
+			// The rest of the REJECT table (the pages that were looked at
+			// are in already)
+			if (wiiaheadmusic && wiirejectlate)
+				P_WiiRejectAhead();
+
+			// Then the sounds first: their long steps need the most room, and
+			// one that is not there when it is heard costs more than a texture.
+			// Half of the time, the textures have the other half; all of it
+			// for one when the other is done or cannot use it.
+			if (wiiaheadmusic && !wiiaheadsounds && !wanted)
+			{
+				wiiaheaduntil = wiiaheadtextures ? wiiaheadend : start + (wiiaheadend - start)/2;
+				wiiaheadsounds = S_PrecacheLevelSounds();
+			}
+			wiiaheaduntil = wiiaheadend;
+#ifdef HWRENDER
+			if (wiiaheadmusic && !wiiaheadtextures)
+			{
+				wiiaheadtextures = (rendermode != render_opengl) || HWR_PrecacheLevel();
+				if (wiiaheadtextures && !wiiaheadsounds && !wanted)
+					wiiaheadsounds = S_PrecacheLevelSounds();
+			}
+#else
+			wiiaheadtextures = true;
+#endif
+
+			// and when all of that is in, what the end of the race plays
+			if (wiiaheadmusic && wiiaheadtextures && wiiaheadsounds && !wiirejectlate && !wiiaheadendings)
+				wiiaheadendings = S_MusicAheadStep(true);
+		}
+
+		now = I_GetPreciseTime();
+		P_WiiStepOver(now);
+		wiiaheadlimited = wiiaheadslice = wiiaheadcalm = wiiaheadforce = false;
+
+		if (!go)
+			return true; // (only those sounds: nothing of the level's was left to read)
+
+		// (a frame that was late before this began is late by what this took)
+		wiisliced.frames++;
+		wiisliced.spent += now - start;
+		if (!hasdue || (INT64)(start - due) > 0)
+			due = start;
+		if (calm)
+			wiisliced.calmframes++;
+		if ((INT64)(now - due) > 0)
+		{
+			wiisliced.late++;
+			if (calm)
+				wiisliced.calmlate++;
+			if (now - due > wiisliced.worst)
+				wiisliced.worst = now - due;
+		}
+
+		if (!wiiaheadtextures || !wiiaheadsounds || !wiiaheadmusic || !wiiaheadendings || wiirejectlate)
+			return true; // more of it in the next frame
+	}
+
+	if (!wiiaheadmore)
+		return false;
+
+	wiiaheadmore = false;
+	if (!wanted)
+		I_DropSfxInPieces(); // (one that the countdown's end found half done)
+	W_PieceDrop(); // (and a piece of music likewise)
+	I_OutputMsg("Net game: reading ahead went on until %u tics into the level, %s\n", (unsigned)leveltime,
+		go ? "that was all of it" : "the rest is loaded when it is needed");
+	P_WiiLoadAheadReport();
+	S_PrecacheLevelSoundsReport();
+#ifdef HWRENDER
+	if (rendermode == render_opengl)
+		HWR_PrecacheReport();
+#endif
+	return true;
+}
+
+// While the tics a load missed are being run and nothing is drawn yet
+// (NetCatchingUp in d_clisrv.c): this many milliseconds of making the
+// level's walls, floors and sprites, nearest first, for the picture that
+// comes when that is over.
+void P_WiiLoadAheadForPicture(UINT32 ms)
+{
+	wiiaheadforpicture = true;
+	P_WiiLoadAheadSlice(I_GetPreciseTime() + P_WiiMilliseconds(ms + NETLOADAHEADMARGIN), true, true);
+	wiiaheadforpicture = false;
+}
+
+// The intro, the title screen and the menus over it have most of every
+// frame to spare, and the first race after the game was started made the
+// whole list in its load: 2471 textures and 47 sounds, 5.8 of the 7 seconds
+// of the thirty-fifth build's first join. Those are made here instead, in
+// the time each of these frames has left, as a race's frames do with what
+// its load did not get to: textures of the kind that stays from one level
+// to the next (hw_cache.c), sounds in their own memory (sdl/mixer_sound.c).
+// The first race finds them there, and its load makes only what is still
+// missing. A level loaded ends it; back at the title after a level, where
+// the textures are let go of (HWR_ClearTexturesForTitle), it begins again.
+static struct
+{
+	boolean begun, sounds, textures, reported;
+	UINT32 frames;
+	precise_t first, spent;
+} wiimenuahead;
+
+boolean P_WiiAtMenus(void)
+{
+	return (gamestate == GS_INTRO || gamestate == GS_TITLESCREEN)
+		&& !levelloading && !dedicated && !demo.playback;
+}
+
+static void P_WiiLoadAheadMenusReport(void)
+{
+	I_OutputMsg("Menus: read ahead in %u frames, %u ms of their spare time, over %u s%s\n",
+		(unsigned)wiimenuahead.frames, (unsigned)(P_WiiMicroseconds(wiimenuahead.spent)/1000),
+		(unsigned)(P_WiiMsSince(wiimenuahead.first)/1000),
+		(wiimenuahead.sounds && wiimenuahead.textures) ? ", that was all of it" : ", a level was loaded before it was done");
+	S_PrecacheLevelSoundsReport();
+#ifdef HWRENDER
+	HWR_PrecacheMenusReport();
+#endif
+	wiimenuahead.reported = true;
+}
+
+// A level is being loaded: what the menus read ahead is over
+static void P_WiiLoadAheadMenusOver(void)
+{
+	if (wiimenuahead.begun && wiimenuahead.frames && !wiimenuahead.reported)
+		P_WiiLoadAheadMenusReport();
+	wiimenuahead.begun = false;
+}
+
+// From P_WiiLoadAheadSlice at the menus. Returns whether it did anything.
+static boolean P_WiiLoadAheadMenus(precise_t due, boolean hasdue)
+{
+	precise_t start, now;
+
+	if (!wiimenuahead.begun)
+	{
+		memset(&wiimenuahead, 0, sizeof (wiimenuahead));
+		wiimenuahead.begun = true;
+		S_PrecacheLevelSoundsBegin();
+#ifdef HWRENDER
+		HWR_PrecacheMenusBegin();
+#else
+		wiimenuahead.textures = true;
+#endif
+	}
+	if (wiimenuahead.sounds && wiimenuahead.textures)
+		return false;
+
+	// Only in a frame's own spare time: nothing at the menus has to be
+	// made by any time, a picture held up for it would be for nothing.
+	start = I_GetPreciseTime();
+	if (!hasdue)
+		return false;
+	wiiaheadend = due - P_WiiMilliseconds(NETLOADAHEADMARGIN);
+	if ((INT64)(wiiaheadend - start) < (INT64)P_WiiMilliseconds(NETLOADAHEADLEAST))
+		return false;
+
+	if (!wiimenuahead.frames)
+		wiimenuahead.first = start;
+	P_WiiStepNeedsBegin();
+	wiiaheadlimited = wiiaheadslice = true;
+	wiiaheaduntil = wiiaheadend;
+
+	// The textures first, they are most of it; then the sounds
+#ifdef HWRENDER
+	if (!wiimenuahead.textures)
+		wiimenuahead.textures = HWR_PrecacheMenus();
+#endif
+	if (wiimenuahead.textures && !wiimenuahead.sounds)
+		wiimenuahead.sounds = S_PrecacheLevelSounds();
+
+	now = I_GetPreciseTime();
+	P_WiiStepOver(now);
+	wiiaheadlimited = wiiaheadslice = false;
+
+	wiimenuahead.frames++;
+	wiimenuahead.spent += now - start;
+	if (wiimenuahead.sounds && wiimenuahead.textures)
+		P_WiiLoadAheadMenusReport();
+	return true;
+}
+
+// A step of loading a level begins. The log gets a line and is put on the
+// card with it, and the thread that watches for the game standing still
+// (I_WiiAlive, sdl/i_wii.c) knows where it was. The twenty-fourth build
+// stopped somewhere in here and nothing could say where.
+void P_WiiLoadStage(const char *stage)
+{
+	I_WiiAlive(stage);
+	I_OutputMsg("Loading, %u ms in: %s\n", (unsigned)P_WiiLoadTime(), stage);
+#ifdef LOGMESSAGES
+	// (Not in someone else's net game: ten of these were a tenth of a second
+	// of a load its server does not wait for. The thread that watches puts
+	// its own report on the card.)
+	if (logstream && (!netgame || server))
+		fsync(fileno(logstream));
+#endif
+}
+
+// Memory is the tight resource here, keep a trace of it in the log.
+static void P_WiiLogMemory(const char *when)
+{
+	UINT32 pieces, atend, pooled, poolsize;
+
+	I_OutputMsg("Memory, %s: %u KB free, %u KB level, %u KB cache, %u KB static, %u KB sound\n", when,
+		(unsigned)(I_GetFreeMem(NULL)>>10),
+		(unsigned)(Z_TagsUsage(PU_LEVEL, PU_PURGELEVEL - 1)>>10),
+		(unsigned)(Z_TagUsage(PU_CACHE)>>10),
+		(unsigned)(Z_TagUsage(PU_STATIC)>>10),
+		(unsigned)(Z_TagsUsage(PU_SOUND, PU_MUSIC)>>10));
+	// The twenty-first build ran out of memory with 17 MB free, none of it
+	// in a piece of 2 MB. This says how the free memory lies, and how full
+	// the memory is that the sounds were given to keep them out of it.
+	I_GetFreeMemShape(&pieces, &atend);
+	I_SfxMemory(&pooled, &poolsize);
+	I_OutputMsg("Memory, %s: the free memory is in %u pieces, %u KB of it in one at the end; "
+		"sounds that stay have %u KB of their %u KB\n", when,
+		(unsigned)pieces, (unsigned)(atend>>10), (unsigned)(pooled>>10), (unsigned)(poolsize>>10));
+#ifdef GEKKO
+	{
+		// The fifty-sixth build crashed with 3.6 MB free in 2568 pieces and
+		// none of 357 KB, after four online races with 36 addons: how long
+		// the longest is, what Lua has of the heap (each addon's scripts
+		// are in it, LUA_Alloc), and what the libraries had to put outside
+		// it (z_zone.c, Z_WiiLibMalloc), since the line before.
+		UINT32 outside, most, times, failed, lost;
+
+		Z_WiiLibMemory(&outside, &most, &times, &failed, &lost);
+		I_OutputMsg("Memory, %s: the longest free piece of the heap is %u KB; Lua has %u KB of the heap; "
+			"the libraries have %u KB outside it (%u KB at the most, %u blocks went there), %u asks found no room anywhere, %u blocks could not be given back\n", when,
+			I_WiiLargestFree()>>10, (unsigned)(Z_TagUsage(PU_LUA)>>10),
+			(unsigned)(outside>>10), (unsigned)(most>>10), (unsigned)times, (unsigned)failed, (unsigned)lost);
+	}
+#endif
+	// The twenty-third build ran out with 14 MB free and no piece of 1.5 MB:
+	// what a level allocates lay in the heap between what stays. It has
+	// memory of its own now, which should be all but empty after "level
+	// purged", and the free memory above is the heap's alone.
+	Z_WiiLogLevelMemory(when);
+#ifdef HWRENDER
+	if (rendermode == render_opengl)
+	{
+		UINT32 texsize = 0, texused = 0, texoutside = 0, droppedbytes = 0, keptsize = 0, keptused = 0;
+		const UINT32 dropped = GXDrv_TexturesDropped(&droppedbytes);
+
+		// The twenty-second build ran out with 11 MB free and no piece of
+		// 256 KB: the textures lay in the heap between what stays. This
+		// says how full their own memory is, how much of them is in the
+		// heap all the same, and what had to go to make room.
+		GXDrv_TexturePool(&texsize, &texused, &texoutside);
+		I_OutputMsg("Memory, %s: %u KB of textures with GX, %u KB plane polygons\n", when,
+			(unsigned)(HWD.pfnGetTextureUsed()>>10),
+			(unsigned)(Z_TagUsage(PU_HWRPLANE)>>10));
+		I_OutputMsg("Memory, %s: the textures have %u KB of their %u KB, %u KB more are in the heap; "
+			"%u of them (%u KB) were let go of to make room\n", when,
+			(unsigned)(texused>>10), (unsigned)(texsize>>10), (unsigned)(texoutside>>10),
+			(unsigned)dropped, (unsigned)(droppedbytes>>10));
+		// The textures every level shows alike stay from one to the next
+		// since the thirtieth build, in a part of that memory of their own.
+		// After "level purged" what is left with GX is what stayed.
+		GXDrv_TexturePoolKept(&keptsize, &keptused);
+		I_OutputMsg("Memory, %s: the part of it for the textures that stay has %u KB of its %u KB taken\n", when,
+			(unsigned)(keptused>>10), (unsigned)(keptsize>>10));
+	}
+#endif
+#ifdef LOGMESSAGES
+	if (logstream)
+		fsync(fileno(logstream)); // loading anyway, a good time to get the log onto the card
+#endif
+}
+#endif
+
+/** Loads a level from a lump or external wad.
+  *
+  * \param skipprecip If true, don't spawn precipitation.
+  * \todo Clean up, refactor, split up; get rid of the bloat.
+  */
+boolean P_SetupLevel(boolean skipprecip)
+{
+	// use gamemap to get map number.
+	// 99% of the things already did, so.
+	// Map header should always be in place at this point
+	INT32 i, loadprecip = 1, ranspecialwipe = 0;
+	INT32 loademblems = 1;
+	INT32 fromnetsave = 0;
+	boolean loadedbm = false;
+	sector_t *ss;
+	boolean chase;
+
+	levelloading = true;
+
+	// This is needed. Don't touch.
+	maptol = mapheaderinfo[gamemap-1]->typeoflevel;
+
+	CON_Drawer(); // let the user know what we are going to do
+	I_FinishUpdate(); // page flip or blit buffer
+
+	// Initialize sector node list.
+	P_Initsecnode();
+
+	if (netgame || multiplayer)
+		cv_debug = botskin = 0;
+
+	if (metalplayback)
+		G_StopMetalDemo();
+
+	// Clear CECHO messages
+	HU_ClearCEcho();
+
+	if (mapheaderinfo[gamemap-1]->runsoc[0] != '#')
+		P_RunSOC(mapheaderinfo[gamemap-1]->runsoc);
+
+	if (cv_runscripts.value && mapheaderinfo[gamemap-1]->scriptname[0] != '#')
+		P_RunLevelScript(mapheaderinfo[gamemap-1]->scriptname);
+
+	P_LevelInitStuff();
+
+	for (i = 0; i <= splitscreen; i++)
+		postimgtype[i] = postimg_none;
+
+	if (mapheaderinfo[gamemap-1]->forcecharacter[0] != '\0'
+	&& atoi(mapheaderinfo[gamemap-1]->forcecharacter) != 255)
+		P_ForceCharacter(mapheaderinfo[gamemap-1]->forcecharacter);
+
+	// chasecam on in chaos, race, coop
+	// chasecam off in match, tag, capture the flag
+	chase = true; // srb2kart: always on
+
+	if (!dedicated)
+	{
+		// Salt: CV_ClearChangedFlags() messes with your settings :(
+		/*if (!cv_cam_speed.changed)
+			CV_Set(&cv_cam_speed, cv_cam_speed.defaultvalue);*/
+
+		if (!cv_chasecam.changed)
+			CV_SetValue(&cv_chasecam, chase);
+
+		// same for second player
+		if (!cv_chasecam2.changed)
+			CV_SetValue(&cv_chasecam2, chase);
+
+		if (!cv_chasecam3.changed)
+			CV_SetValue(&cv_chasecam3, chase);
+
+		if (!cv_chasecam4.changed)
+			CV_SetValue(&cv_chasecam4, chase);
+	}
+
+	// Initial height of PointOfView
+	// will be set by player think.
+	players[consoleplayer].viewz = 1;
+
+	// Encore mode fade to pink to white
+	// This is handled BEFORE sounds are stopped.
+	if (encoremode && !prevencoremode && !demo.rewinding)
+	{
+		tic_t locstarttime, endtime, nowtime;
+
+		if (rendermode != render_none)
+		{
+			S_StopMusic(); // er, about that...
+
+			S_StartSound(NULL, sfx_ruby1);
+
+			F_WipeStartScreen();
+			V_DrawFill(0, 0, BASEVIDWIDTH, BASEVIDHEIGHT, 122);
+
+			F_WipeEndScreen();
+			F_RunWipe(wipedefs[wipe_speclevel_towhite], false);
+
+			F_WipeStartScreen();
+			V_DrawFill(0, 0, BASEVIDWIDTH, BASEVIDHEIGHT, 120);
+
+			F_WipeEndScreen();
+			F_RunWipe(wipedefs[wipe_level_final], false);
+		}
+		else //dedicated servers can call this now, to wait the appropriate amount of time for clients to wipe
+		{
+			F_RunWipe(wipedefs[wipe_speclevel_towhite], false);
+			F_RunWipe(wipedefs[wipe_level_final], false);
+		}
+		
+		locstarttime = nowtime = lastwipetic;
+		endtime = locstarttime + (3*TICRATE)/2;
+
+		// Hold on white for extra effect.
+		while (nowtime < endtime)
+		{
+			// wait loop
+			while (!((nowtime = I_GetTime()) - lastwipetic))
+			{
+				I_Sleep(cv_sleep.value);
+				I_UpdateTime(cv_timescale.value);
+			}
+			lastwipetic = nowtime;
+			if (moviemode) // make sure we save frames for the white hold too
+				M_SaveFrame();
+
+			// Keep the network alive
+			NetKeepAlive();
+		}
+
+		ranspecialwipe = 1;
+	}
+
+	// Make sure all sounds are stopped before Z_FreeTags.
+	S_StopSounds();
+#ifdef _WII
+	P_WiiLoadAheadMenusOver(); // (what the menus read ahead, for the log)
+	S_ClearSfxForLevel(); // (they stay when they can, see s_sound.c)
+#else
+	S_ClearSfx();
+#endif
+
+	// As oddly named as this is, this handles music only.
+	// We should be fine starting it here.
+	S_Start();
+
+	levelfadecol = (encoremode && !ranspecialwipe ? 122 : 120);
+
+	// Let's fade to white here
+	// But only if we didn't do the encore startup wipe
+	if (!ranspecialwipe && !demo.rewinding)
+	{
+		if(rendermode != render_none)
+		{
+			F_WipeStartScreen();
+			V_DrawFill(0, 0, BASEVIDWIDTH, BASEVIDHEIGHT, levelfadecol);
+
+			F_WipeEndScreen();
+			F_RunWipe(wipedefs[(encoremode ? wipe_level_final : wipe_level_toblack)], false);
+		}
+		else //dedicated servers
+		{
+			F_RunWipe(wipedefs[(encoremode ? wipe_level_final : wipe_level_toblack)], false);
+		}
+	}
+
+	// Reset the palette now all fades have been done
+	if (rendermode != render_none)
+		V_SetPaletteLump(GetPalette()); // Set the level palette
+
+	// Print "SPEEDING OFF TO [ZONE] [ACT 1]..."
+	/*if (rendermode != render_none)
+	{
+		// Don't include these in the fade!
+		char tx[64];
+		V_DrawSmallString(1, 191, V_ALLOWLOWERCASE, M_GetText("Speeding off to..."));
+		snprintf(tx, 63, "%s%s%s",
+			mapheaderinfo[gamemap-1]->lvlttl,
+			(strlen(mapheaderinfo[gamemap-1]->zonttl) > 0) ? va(" %s",mapheaderinfo[gamemap-1]->zonttl) : // SRB2kart
+			((mapheaderinfo[gamemap-1]->levelflags & LF_NOZONE) ? "" : " Zone"),
+			(strlen(mapheaderinfo[gamemap-1]->actnum) > 0) ? va(", Act %s",mapheaderinfo[gamemap-1]->actnum) : "");
+		V_DrawSmallString(1, 195, V_ALLOWLOWERCASE, tx);
+		I_UpdateNoVsync();
+	}*/
+
+#ifdef HAVE_BLUA
+	LUA_InvalidateLevel();
+#endif
+
+	for (ss = sectors; sectors+numsectors != ss; ss++)
+	{
+		Z_Free(ss->attached);
+		Z_Free(ss->attachedsolid);
+	}
+
+	// Clear pointers that would be left dangling by the purge
+	R_FlushTranslationColormapCache();
+
+#ifdef _WII
+	wiiloadstart = I_GetPreciseTime();
+	wiiloadcut = false;
+	wiiaheadmore = wiiaheadlimited = wiiaheadslice = wiiaheadcalm = wiiaheadwanted = false;
+	wiirejectlate = false; // (the table goes with the level)
+	W_PieceDrop(); // and so does a lump that was half read
+#if defined (HWRENDER) && defined (GXPROF)
+	GXDrv_ProfReport(); // how the level that is going away ran
+#endif
+	// and what it had to load in the middle of it (in someone else's net
+	// game that was written behind the results, see Y_StartIntermission)
+	if (!netgame || server)
+		I_WiiAheadSave();
+	P_WiiLogMemory("leaving level");
+#endif
+	Z_FreeTags(PU_LEVEL, PU_PURGELEVEL - 1);
+#ifdef _WII
+	// Cached lumps and built textures are never let go of otherwise,
+	// and one level's worth is all that fits in memory.
+	Z_FreeTags(PU_CACHE, PU_CACHE);
+#ifdef HWRENDER
+	if (rendermode == render_opengl)
+	{
+		// Let go of the last level's textures before loading this one's
+		// world, not after. The patch headers the WAD files keep track of
+		// are purgable in name only, nothing would know they were gone.
+		// (What every level shows alike stays with GX, see hw_cache.c.)
+		HWR_ClearLevelTextures();
+		Z_FreeTags(PU_PURGELEVEL, PU_HWRPATCHINFO_UNLOCKED - 1);
+	}
+	else
+#endif
+	Z_FreeTags(PU_PURGELEVEL, INT32_MAX);
+#ifdef HAVE_BLUA
+	{
+		// what Lua no longer uses, back to the heap before the load (lua_script.c)
+		const precise_t collectstart = I_GetPreciseTime();
+		UINT32 luabefore, luaafter;
+
+		LUA_WiiCollect(&luabefore, &luaafter);
+		if (luabefore)
+			I_OutputMsg("Memory, level purged: Lua had %u KB, %u KB after collecting all it no longer uses (%u ms)\n",
+				(unsigned)luabefore, (unsigned)luaafter,
+				(unsigned)(((UINT64)(I_GetPreciseTime() - collectstart) * 1000) / I_GetPrecisePrecision()));
+	}
+#endif
+	P_WiiLogMemory("level purged");
+	Z_WiiLevelLoading(true); // (z_zone.c: room is kept for what the level makes later)
+	R_WiiForgetPoints(); // (r_main.c: its subsectors are gone)
+	NetLoadingKeepAlive();
+	P_WiiLoadStage("the map's tables");
+#endif
+
+#if defined (WALLSPLATS) || defined (FLOORSPLATS)
+	// clear the splats from previous level
+	R_ClearLevelSplats();
+#endif
+
+	R_InitializeLevelInterpolators();
+
+	P_InitThinkers();
+	R_InitMobjInterpolators();
+	P_InitCachedActions();
+
+	/// \note for not spawning precipitation, etc. when loading netgame snapshots
+	if (skipprecip)
+	{
+		fromnetsave = 1;
+		loadprecip = 0;
+		loademblems = 0;
+	}
+
+	// internal game map
+	maplumpname = G_BuildMapName(gamemap);
+	//lastloadedmaplumpnum = LUMPERROR;
+	lastloadedmaplumpnum = W_CheckNumForName(maplumpname);
+
+	if (lastloadedmaplumpnum == INT16_MAX)
+		I_Error("Map %s not found.\n", maplumpname);
+
+	R_ReInitColormaps(mapheaderinfo[gamemap-1]->palette,
+		(encoremode ? W_CheckNumForName(va("%sE", maplumpname)) : LUMPERROR));
+	CON_SetupBackColormap();
+
+	// SRB2 determines the sky texture to be used depending on the map header.
+	P_SetupLevelSky(mapheaderinfo[gamemap-1]->skynum, true);
+
+#if defined (WIIFASTLOAD) && defined (NOMD5)
+	// A level kept as a WAD in a PK3 has its lumps in that WAD: the four
+	// after it in the PK3 are other files (the next levels' WADs, up to
+	// megabytes each), read for MD5s that are all zeroes without MD5 anyway.
+	if (W_IsLumpWad(lastloadedmaplumpnum))
+		memset(&mapmd5, 0, sizeof (mapmd5));
+	else
+#endif
+	P_MakeMapMD5(lastloadedmaplumpnum, &mapmd5);
+
+	// HACK ALERT: Cache the WAD, get the map data into the tables, free memory.
+	// As it is implemented right now, we're assuming an uncompressed WAD.
+	// (As in, a normal PWAD, not ZWAD or anything. The lump itself can be compressed.)
+	// We're not accounting for extra lumps and scrambled lump positions. Any additional data will cause an error.
+#ifdef _WII
+	if (W_IsLumpWad(lastloadedmaplumpnum))
+	{
+		// The same as below, each lump in a block of its own, let go of
+		// once its table is made (W_WiiReadMapWad: the header in the WAD's
+		// byte order, one unpacking for all of them).
+		wiimapwad_t mw;
+
+		W_WiiReadMapWad(lastloadedmaplumpnum, ((1u<<WIIMAPWADLUMPS) - 1) & ~(1u<<ML_LABEL), &mw);
+
+		if (mw.numlumps < ML_REJECT) // at least 9 lumps should be in the wad for a map to be loaded
+		{
+			I_Error("Bad WAD file for map %s!\n", maplumpname);
+		}
+
+		if (mw.numlumps > ML_BLOCKMAP) // enough room for a BLOCKMAP lump at least
+		{
+			loadedbm = P_LoadRawBlockMap(mw.data[ML_BLOCKMAP], mw.size[ML_BLOCKMAP], mw.name[ML_BLOCKMAP]);
+		}
+		W_WiiFreeMapWad(&mw, ML_BLOCKMAP);
+		P_LoadRawVertexes(mw.data[ML_VERTEXES], mw.size[ML_VERTEXES]);
+		W_WiiFreeMapWad(&mw, ML_VERTEXES);
+		P_LoadRawSectors(mw.data[ML_SECTORS], mw.size[ML_SECTORS]);
+		W_WiiFreeMapWad(&mw, ML_SECTORS);
+		P_LoadRawSideDefs(mw.size[ML_SIDEDEFS]);
+		P_LoadRawLineDefs(mw.data[ML_LINEDEFS], mw.size[ML_LINEDEFS]);
+		W_WiiFreeMapWad(&mw, ML_LINEDEFS);
+		P_LoadRawSideDefs2(mw.data[ML_SIDEDEFS]);
+		W_WiiFreeMapWad(&mw, ML_SIDEDEFS);
+		P_LoadRawSubsectors(mw.data[ML_SSECTORS], mw.size[ML_SSECTORS]);
+		W_WiiFreeMapWad(&mw, ML_SSECTORS);
+		P_LoadRawNodes(mw.data[ML_NODES], mw.size[ML_NODES]);
+		W_WiiFreeMapWad(&mw, ML_NODES);
+		P_LoadRawSegs(mw.data[ML_SEGS], mw.size[ML_SEGS]);
+		W_WiiFreeMapWad(&mw, ML_SEGS);
+		if (mw.numlumps > ML_REJECT) // enough room for a REJECT lump at least
+		{
+			P_LoadRawReject(mw.data[ML_REJECT], mw.size[ML_REJECT], mw.name[ML_REJECT]);
+		}
+		else
+		{
+			rejectmatrix = NULL;
+		}
+		W_WiiFreeMapWad(&mw, ML_REJECT);
+
+		// Important: take care of the ordering of the next functions.
+		if (!loadedbm)
+			P_CreateBlockMap(); // Graue 02-29-2004
+		P_LoadLineDefs2();
+		P_GroupLines();
+		numdmstarts = numredctfstarts = numbluectfstarts = 0;
+
+		// reset the player starts
+		for (i = 0; i < MAXPLAYERS; i++)
+			playerstarts[i] = NULL;
+		for (i = 0; i < 2; i++)
+			skyboxmo[i] = NULL;
+		P_MapStart();
+
+		P_PrepareRawThings(mw.data[ML_THINGS], mw.size[ML_THINGS]);
+		W_WiiFreeMapWad(&mw, -1);
+	}
+	else
+#endif
+	if (W_IsLumpWad(lastloadedmaplumpnum))
+	{
+		// Remember that we're assuming that the WAD will have a specific set of lumps in a specific order.
+		UINT8 *wadData = W_CacheLumpNum(lastloadedmaplumpnum, PU_STATIC);
+		//filelump_t *fileinfo = wadData + ((wadinfo_t *)wadData)->infotableofs;
+		filelump_t *fileinfo = (filelump_t *)(wadData + ((wadinfo_t *)wadData)->infotableofs);
+		UINT32 numlumps = ((wadinfo_t *)wadData)->numlumps;
+
+		if (numlumps < ML_REJECT) // at least 9 lumps should be in the wad for a map to be loaded
+		{
+			I_Error("Bad WAD file for map %s!\n", maplumpname);
+		}
+
+		if (numlumps > ML_BLOCKMAP) // enough room for a BLOCKMAP lump at least
+		{
+			loadedbm = P_LoadRawBlockMap(
+							wadData + (fileinfo + ML_BLOCKMAP)->filepos,
+							(fileinfo + ML_BLOCKMAP)->size,
+							(fileinfo + ML_BLOCKMAP)->name);
+		}
+		P_LoadRawVertexes(wadData + (fileinfo + ML_VERTEXES)->filepos, (fileinfo + ML_VERTEXES)->size);
+		P_LoadRawSectors(wadData + (fileinfo + ML_SECTORS)->filepos, (fileinfo + ML_SECTORS)->size);
+		P_LoadRawSideDefs((fileinfo + ML_SIDEDEFS)->size);
+		P_LoadRawLineDefs(wadData + (fileinfo + ML_LINEDEFS)->filepos, (fileinfo + ML_LINEDEFS)->size);
+		P_LoadRawSideDefs2(wadData + (fileinfo + ML_SIDEDEFS)->filepos);
+		P_LoadRawSubsectors(wadData + (fileinfo + ML_SSECTORS)->filepos, (fileinfo + ML_SSECTORS)->size);
+		P_LoadRawNodes(wadData + (fileinfo + ML_NODES)->filepos, (fileinfo + ML_NODES)->size);
+		P_LoadRawSegs(wadData + (fileinfo + ML_SEGS)->filepos, (fileinfo + ML_SEGS)->size);
+		if (numlumps > ML_REJECT) // enough room for a REJECT lump at least
+		{
+			P_LoadRawReject(
+					wadData + (fileinfo + ML_REJECT)->filepos,
+					(fileinfo + ML_REJECT)->size,
+					(fileinfo + ML_REJECT)->name);
+		}
+		else
+		{
+			rejectmatrix = NULL;
+		}
+
+		// Important: take care of the ordering of the next functions.
+		if (!loadedbm)
+			P_CreateBlockMap(); // Graue 02-29-2004
+		P_LoadLineDefs2();
+		P_GroupLines();
+		numdmstarts = numredctfstarts = numbluectfstarts = 0;
+
+		// reset the player starts
+		for (i = 0; i < MAXPLAYERS; i++)
+			playerstarts[i] = NULL;
+		for (i = 0; i < 2; i++)
+			skyboxmo[i] = NULL;
+		P_MapStart();
+
+		P_PrepareRawThings(wadData + (fileinfo + ML_THINGS)->filepos, (fileinfo + ML_THINGS)->size);
+		Z_Free(wadData);
+	}
+	else
+	{
+		// Important: take care of the ordering of the next functions.
+		loadedbm = P_LoadBlockMap(lastloadedmaplumpnum + ML_BLOCKMAP);
+		P_LoadVertexes(lastloadedmaplumpnum + ML_VERTEXES);
+		P_LoadSectors(lastloadedmaplumpnum + ML_SECTORS);
+		P_LoadSideDefs(lastloadedmaplumpnum + ML_SIDEDEFS);
+		P_LoadLineDefs(lastloadedmaplumpnum + ML_LINEDEFS);
+		P_LoadSideDefs2(lastloadedmaplumpnum + ML_SIDEDEFS);
+		P_LoadSubsectors(lastloadedmaplumpnum + ML_SSECTORS);
+		P_LoadNodes(lastloadedmaplumpnum + ML_NODES);
+		P_LoadSegs(lastloadedmaplumpnum + ML_SEGS);
+		P_LoadReject(lastloadedmaplumpnum + ML_REJECT);
+
+		// Important: take care of the ordering of the next functions.
+		if (!loadedbm)
+			P_CreateBlockMap(); // Graue 02-29-2004
+
+		P_LoadLineDefs2();
+		P_GroupLines();
+		numdmstarts = numredctfstarts = numbluectfstarts = 0;
+
+		// reset the player starts
+		for (i = 0; i < MAXPLAYERS; i++)
+			playerstarts[i] = NULL;
+		for (i = 0; i < 2; i++)
+			skyboxmo[i] = NULL;
+		P_MapStart();
+		P_PrepareThings(lastloadedmaplumpnum + ML_THINGS);
+	}
+
+#ifdef _WII
+	NetLoadingKeepAlive();
+	P_WiiLoadStage("the map's things");
+	// when each side and line last changed (r_state.h), freed with the
+	// level (the zone sets the pointers to NULL then)
+	Z_Calloc(numsides * sizeof (*wiisidestamp), PU_LEVEL, &wiisidestamp);
+	Z_Calloc(numlines * sizeof (*wiilinestamp), PU_LEVEL, &wiilinestamp);
+	wiisidestampmax = wiilinestampmax = wiiworldepoch;
+	P_WiiAllChanged();
+#endif
+
+	P_ResetDynamicSlopes();
+
+	P_LoadThings();
+
+	P_SpawnSecretItems(loademblems);
+
+	for (numcoopstarts = 0; numcoopstarts < MAXPLAYERS; numcoopstarts++)
+		if (!playerstarts[numcoopstarts])
+			break;
+
+	globalweather = mapheaderinfo[gamemap-1]->weather;
+
+	// set up world state
+#ifdef _WII
+	P_WiiLoadStage("the map's specials");
+#endif
+	P_SpawnSpecials(fromnetsave);
+
+	if (loadprecip) //  ugly hack for P_NetUnArchiveMisc (and P_LoadNetGame)
+		P_SpawnPrecipitation();
+
+#ifdef HWRENDER // not win32 only 19990829 by Kin
+	if (rendermode != render_soft && rendermode != render_none)
+	{
+#ifdef _WII
+		P_WiiLoadStage("the floors' polygons");
+#endif
+		// Correct missing sidedefs & deep water trick
+		HWR_CorrectSWTricks();
+		HWR_CreatePlanePolygons((INT32)numnodes - 1);
+	}
+#endif
+
+#ifdef _WII
+	NetLoadingKeepAlive();
+	P_WiiLoadStage("the players");
+#endif
+
+	// oh god I hope this helps
+	// (addendum: apparently it does!
+	//  none of this needs to be done because it's not the beginning of the map when
+	//  a netgame save is being loaded, and could actively be harmful by messing with
+	//  the client's view of the data.)
+	if (fromnetsave)
+		goto netgameskip;
+	// ==========
+
+	for (i = 0; i < MAXPLAYERS; i++)
+		if (playeringame[i])
+		{
+			players[i].pflags &= ~PF_NIGHTSMODE;
+
+			// Start players with pity shields if possible
+			players[i].pity = -1;
+
+			if (!G_RaceGametype())
+			{
+				players[i].mo = NULL;
+				G_DoReborn(i);
+			}
+			else // gametype is GT_COOP or GT_RACE
+			{
+				players[i].mo = NULL;
+
+				if (players[i].starposttime)
+				{
+					G_SpawnPlayer(i, true);
+				}
+				else
+					G_SpawnPlayer(i, false);
+			}
+		}
+
+	if (modeattacking == ATTACKING_RECORD && !demo.playback)
+		P_LoadRecordGhosts();
+	/*else if (modeattacking == ATTACKING_NIGHTS && !demo.playback)
+		P_LoadNightsGhosts();*/
+
+	if (G_TagGametype())
+	{
+		INT32 realnumplayers = 0;
+		INT32 playersactive[MAXPLAYERS];
+
+		//I just realized how problematic this code can be.
+		//D_NumPlayers() will not always cover the scope of the netgame.
+		//What if one player is node 0 and the other node 31?
+		//The solution? Make a temp array of all players that are currently playing and pick from them.
+		//Future todo? When a player leaves, shift all nodes down so D_NumPlayers() can be used as intended?
+		//Also, you'd never have to loop through all 32 players slots to find anything ever again.
+		for (i = 0; i < MAXPLAYERS; i++)
+		{
+			if (playeringame[i] && !players[i].spectator)
+			{
+				playersactive[realnumplayers] = i; //stores the player's node in the array.
+				realnumplayers++;
+			}
+		}
+
+		if (realnumplayers) //this should also fix the dedicated crash bug. You only pick a player if one exists to be picked.
+		{
+			i = P_RandomKey(realnumplayers);
+			players[playersactive[i]].pflags |= PF_TAGIT; //choose our initial tagger before map starts.
+
+			// Taken and modified from G_DoReborn()
+			// Remove the player so he can respawn elsewhere.
+			// first dissasociate the corpse
+			if (players[playersactive[i]].mo)
+				P_RemoveMobj(players[playersactive[i]].mo);
+
+			G_SpawnPlayer(playersactive[i], false); //respawn the lucky player in his dedicated spawn location.
+		}
+		else
+			CONS_Printf(M_GetText("No player currently available to become IT. Awaiting available players.\n"));
+
+	}
+	else if (G_RaceGametype() && server)
+		CV_StealthSetValue(&cv_numlaps,
+			((netgame || multiplayer) && cv_basenumlaps.value
+				&& (!(mapheaderinfo[gamemap - 1]->levelflags & LF_SECTIONRACE)
+					|| (mapheaderinfo[gamemap - 1]->numlaps > cv_basenumlaps.value)))
+			? cv_basenumlaps.value
+			: mapheaderinfo[gamemap - 1]->numlaps);
+
+	// Start recording replay in multiplayer with a temp filename
+	//@TODO I'd like to fix dedis crashing when recording replays for the future too...
+	if (!demo.playback && multiplayer && !dedicated) {
+		static char buf[256];
+		sprintf(buf, "replay"PATHSEP"online"PATHSEP"%d-%s", (int) (time(NULL)), G_BuildMapName(gamemap));
+
+		I_mkdir(va("%s"PATHSEP"replay", srb2home), 0755);
+		I_mkdir(va("%s"PATHSEP"replay"PATHSEP"online", srb2home), 0755);
+		G_RecordDemo(buf);
+	}
+
+	wantedcalcdelay = wantedfrequency*2;
+	indirectitemcooldown = 0;
+	hyubgone = 0;
+	mapreset = 0;
+	nospectategrief = 0;
+	thwompsactive = false;
+	spbplace = -1;
+
+	startedInFreePlay = false;
+	{
+		UINT8 nump = 0;
+		for (i = 0; i < MAXPLAYERS; i++)
+		{
+			if (!playeringame[i] || players[i].spectator)
+			{
+				continue;
+			}
+
+			nump++;
+			if (nump == 2)
+			{
+				break;
+			}
+		}
+
+		if (nump <= 1)
+		{
+			startedInFreePlay = true;
+		}
+	}
+
+	// ===========
+	// landing point for netgames.
+	netgameskip:
+
+	if (!dedicated)
+	{
+		if (!demo.freecam)
+			for (i = 0; i <= splitscreen; i++)
+				P_SetupCamera(displayplayers[i], &camera[i]);
+
+		// Salt: CV_ClearChangedFlags() messes with your settings :(
+		/*if (!cv_cam_height.changed)
+			CV_Set(&cv_cam_height, cv_cam_height.defaultvalue);
+
+		if (!cv_cam_dist.changed)
+			CV_Set(&cv_cam_dist, cv_cam_dist.defaultvalue);
+
+		if (!cv_cam2_height.changed)
+			CV_Set(&cv_cam2_height, cv_cam2_height.defaultvalue);
+
+		if (!cv_cam2_dist.changed)
+			CV_Set(&cv_cam2_dist, cv_cam2_dist.defaultvalue);*/
+
+		// Though, I don't think anyone would care about cam_rotate being reset back to the only value that makes sense :P
+		if (!cv_cam_rotate.changed)
+			CV_Set(&cv_cam_rotate, cv_cam_rotate.defaultvalue);
+
+		if (!cv_cam2_rotate.changed)
+			CV_Set(&cv_cam2_rotate, cv_cam2_rotate.defaultvalue);
+
+		if (!cv_cam3_rotate.changed)
+			CV_Set(&cv_cam3_rotate, cv_cam3_rotate.defaultvalue);
+
+		if (!cv_cam4_rotate.changed)
+			CV_Set(&cv_cam4_rotate, cv_cam4_rotate.defaultvalue);
+
+		/*if (!cv_analog.changed)
+			CV_SetValue(&cv_analog, 0);
+		if (!cv_analog2.changed)
+			CV_SetValue(&cv_analog2, 0);
+		if (!cv_analog3.changed)
+			CV_SetValue(&cv_analog3, 0);
+		if (!cv_analog4.changed)
+			CV_SetValue(&cv_analog4, 0);*/
+
+		// Shouldn't be necessary with render parity?
+		/*if (rendermode != render_none)
+			CV_Set(&cv_fov, cv_fov.defaultvalue);*/
+
+		displayplayers[0] = consoleplayer; // Start with your OWN view, please!
+	}
+
+	/*if (cv_useranalog.value)
+		CV_SetValue(&cv_analog, true);
+
+	if ((splitscreen && cv_useranalog2.value) || botingame)
+		CV_SetValue(&cv_analog2, true);
+
+	if (splitscreen > 1 && cv_useranalog3.value)
+		CV_SetValue(&cv_analog3, true);
+
+	if (splitscreen > 2 && cv_useranalog4.value)
+		CV_SetValue(&cv_analog4, true);
+
+	if (twodlevel)
+	{
+		CV_SetValue(&cv_analog4, false);
+		CV_SetValue(&cv_analog3, false);
+		CV_SetValue(&cv_analog2, false);
+		CV_SetValue(&cv_analog, false);
+	}*/
+
+	// clear special respawning que
+	iquehead = iquetail = 0;
+
+	// Fab : 19-07-98 : start cd music for this level (note: can be remapped)
+	I_PlayCD((UINT8)(gamemap), false);
+
+#ifdef _WII
+	Z_WiiLevelLoading(false);
+#endif
+
+	// preload graphics
+#ifdef HWRENDER // not win32 only 19990829 by Kin
+	if (rendermode != render_soft && rendermode != render_none)
+	{
+		HWR_PrepLevelCache(numtextures);
+#ifdef _WII
+		HWR_WiiLevelTextureBudget();
+#endif
+	}
+#endif
+
+	P_MapEnd();
+
+	// Remove the loading shit from the screen
+	if (rendermode != render_none)
+		V_DrawFill(0, 0, BASEVIDWIDTH, BASEVIDHEIGHT, levelfadecol);
+
+	if (precache || dedicated)
+		R_PrecacheLevel();
+
+	nextmapoverride = 0;
+	skipstats = false;
+
+	if (!(netgame || multiplayer) && !majormods)
+		mapvisited[gamemap-1] |= MV_VISITED;
+
+	levelloading = false;
+
+	P_RunCachedActions();
+
+	if (P_CanSave())
+		G_SaveGame((UINT32)cursaveslot);
+
+	if (savedata.lives > 0)
+	{
+		players[consoleplayer].continues = savedata.continues;
+		players[consoleplayer].lives = savedata.lives;
+		players[consoleplayer].score = savedata.score;
+		botskin = savedata.botskin;
+		botcolor = savedata.botcolor;
+		botingame = (savedata.botskin != 0);
+		emeralds = savedata.emeralds;
+		savedata.lives = 0;
+	}
+
+	// assume the skybox is visible on level load.
+	skyVisible = true;
+	memset(skyVisiblePerPlayer, true, sizeof(skyVisiblePerPlayer));
+
+	if (loadprecip) // uglier hack
+	{ // to make a newly loaded level start on the second frame.
+		INT32 buf = gametic % TICQUEUE;
+		for (i = 0; i < MAXPLAYERS; i++)
+		{
+			if (playeringame[i])
+				G_CopyTiccmd(&players[i].cmd, &netcmds[buf][i], 1);
+		}
+		P_PreTicker(2);
+#ifdef HAVE_BLUA
+		LUAh_MapLoad();
+#endif
+	}
+
+	G_AddMapToBuffer(gamemap-1);
+
+#ifdef _WII
+	// Whatever has to be read from the card for this level is read now,
+	// not in the middle of the race. (Not for the demos behind the title
+	// screen, any button ends those.)
+	{
+		// when the level itself and the music were done, and all of it;
+		// how long the sounds and the textures took
+		UINT32 done[4];
+		UINT32 sounds = 0, textures = 0;
+		boolean alltextures = true, allsounds = true, allmusic = true;
+		// Someone else's server does not wait for this
+		const boolean limited = (netgame && !server && !demo.playback);
+		// And when its race has not begun, this console takes no time for
+		// any of it here: the tics it is missing are run first (NetCatchUpBegin
+		// in d_clisrv.c) with the walls and floors made in between, and the
+		// music, the REJECT table, the sounds and the rest are read in the
+		// time the countdown's frames have left (P_WiiLoadAheadSlice). The
+		// thirty-first build gave the music and the first textures a second
+		// here on top of the level's own two and a half, and came out of a
+		// big level's load four seconds behind, with the "3" already gone.
+		const boolean later = (limited && !wiiaheadlatejoin);
+
+		done[0] = done[1] = P_WiiLoadTime();
+		S_PrecacheLevelSoundsBegin();
+		S_MusicAheadBegin();
+		if (precache && !(demo.playback && demo.title) && later)
+		{
+			allmusic = allsounds = false;
+#ifdef HWRENDER
+			if (rendermode == render_opengl)
+				alltextures = false;
+#endif
+		}
+		else if (precache && !(demo.playback && demo.title))
+		{
+			// The music whatever the time is: it is certain to be played, and
+			// read when the race starts it stops the game for a moment there.
+			P_WiiLoadStage("the music");
+			S_PrecacheLevelMusic();
+			done[1] = P_WiiLoadTime();
+
+			wiiaheadlimited = limited;
+			wiiaheadcap = wiiaheadlatejoin ? NETLOADAHEADJOINTIME : NETLOADAHEADTIME;
+			wiiaheaduntil = wiiloadstart + P_WiiMilliseconds(wiiaheadcap);
+
+			// The sounds first, the textures stop when memory gets short. With
+			// a time to keep it is the textures, what is seen at once is drawn
+			// with them and the sounds have the countdown to be loaded in.
+			if (!wiiaheadlimited)
+			{
+				P_WiiLoadStage("the sounds");
+				S_PrecacheLevelSounds();
+			}
+			sounds = P_WiiLoadTime() - done[1];
+			P_WiiLoadStage("the textures");
+			wiiownuntil = I_GetPreciseTime() + P_WiiMilliseconds(NETLOADAHEADOWNLEAST);
+#ifdef HWRENDER
+			if (rendermode == render_opengl)
+				alltextures = HWR_PrecacheLevel();
+#endif
+			textures = P_WiiLoadTime() - done[1] - sounds;
+			if (wiiaheadlimited)
+			{
+				P_WiiLoadStage("the sounds");
+				allsounds = S_PrecacheLevelSounds();
+				sounds = P_WiiLoadTime() - done[1] - textures;
+			}
+
+			wiiaheadlimited = false;
+		}
+		P_WiiLoadAheadLeft(alltextures, allsounds, allmusic);
+		done[3] = P_WiiLoadTime();
+
+		I_OutputMsg("Map %d loaded in %u ms: the level %u, music %u, sounds %u, textures %u\n", gamemap,
+			(unsigned)done[3], (unsigned)done[0], (unsigned)(done[1] - done[0]),
+			(unsigned)sounds, (unsigned)textures);
+		if (later && wiiaheadmore)
+			I_OutputMsg("Net game: the load read nothing ahead, that is done once this console has the server's time%s\n",
+				wiirejectlate ? " (the REJECT table as well)" : "");
+		else
+		{
+			S_PrecacheLevelSoundsReport();
+#ifdef HWRENDER
+			if (rendermode == render_opengl)
+				HWR_PrecacheReport();
+#endif
+			if (wiiaheadmore)
+				I_OutputMsg("Net game: reading ahead was stopped %u ms into the load%s, it goes on in the time the frames have left\n",
+					(unsigned)done[3], wiiaheadlatejoin ? " (a race under way)" : "");
+		}
+		wiiaheadlatejoin = false;
+
+		// (a tic more than it was, rather than one less)
+		NetLoadingDone((tic_t)(((UINT64)done[3] * TICRATE) / 1000) + 1);
+		P_WiiLoadStage("the level is loaded");
+		if (limited)
+			NetCatchUpBegin();
+	}
+#if defined (HWRENDER) && defined (GXPROF)
+	GXDrv_ProfReset(gamemap);
+#endif
+#endif
+
+	return true;
+}
+
+//
+// P_RunSOC
+//
+// Runs a SOC file or a lump, depending on if ".SOC" exists in the filename
+//
+boolean P_RunSOC(const char *socfilename)
+{
+	lumpnum_t lump;
+
+	if (strstr(socfilename, ".soc") != NULL)
+		return P_AddWadFile(socfilename);
+
+	lump = W_CheckNumForName(socfilename);
+	if (lump == LUMPERROR)
+		return false;
+
+	CONS_Printf(M_GetText("Loading SOC lump: %s\n"), socfilename);
+	DEH_LoadDehackedLump(lump);
+
+	return true;
+}
+
+//
+// Add a wadfile to the active wad files,
+// replace sounds, musics, patches, textures, sprites and maps
+//
+boolean P_AddWadFile(const char *wadfilename)
+{
+	UINT16 wadnum;
+
+	if ((wadnum = P_PartialAddWadFile(wadfilename)) == UINT16_MAX)
+		return false;
+
+	P_MultiSetupWadFiles(true);
+	return true;
+}
+
+//
+// Add a WAD file and do the per-WAD setup stages.
+// Call P_MultiSetupWadFiles as soon as possible after any number of these.
+//
+UINT16 P_PartialAddWadFile(const char *wadfilename)
+{
+	size_t i, j, sreplaces = 0, mreplaces = 0, digmreplaces = 0;
+	UINT16 numlumps, wadnum;
+	char *name;
+	boolean mapsadded = false;
+	lumpinfo_t *lumpinfo;
+#ifdef _WII
+	// (how long each part takes, for the log: a join's "Configuring
+	// addons" took 11 s in the thirty-fifth build, nothing said where)
+	const precise_t addstart = I_GetPreciseTime();
+	UINT32 lumpsms, spritesms = 0, skinsms = 0;
+	precise_t partstart;
+#endif
+
+	if ((numlumps = W_InitFile(wadfilename)) == INT16_MAX)
+	{
+		refreshdirmenu |= REFRESHDIR_NOTLOADED;
+		CONS_Printf(M_GetText("Errors occurred while loading %s; not added.\n"), wadfilename);
+		return UINT16_MAX;
+	}
+	else wadnum = (UINT16)(numwadfiles-1);
+#ifdef _WII
+	lumpsms = P_WiiMsSince(addstart);
+	if (partadd_firstwad == UINT16_MAX)
+		partadd_firstwad = wadnum;
+#endif
+
+	if (wadfiles[wadnum]->important)
+		partadd_important = true;
+
+	//
+	// search for sound replacements
+	//
+	lumpinfo = wadfiles[wadnum]->lumpinfo;
+	for (i = 0; i < numlumps; i++, lumpinfo++)
+	{
+		name = lumpinfo->name;
+		if (name[0] == 'D')
+		{
+			if (name[1] == 'S') for (j = 1; j < NUMSFX; j++)
+			{
+				if (S_sfx[j].name && !strnicmp(S_sfx[j].name, name + 2, 6))
+				{
+					// the sound will be reloaded when needed,
+					// since sfx->data will be NULL
+					CONS_Debug(DBG_SETUP, "Sound %.8s replaced\n", name);
+
+					I_FreeSfx(&S_sfx[j]);
+
+					sreplaces++;
+				}
+			}
+			else if (name[1] == '_')
+			{
+				CONS_Debug(DBG_SETUP, "Music %.8s ignored\n", name);
+				mreplaces++;
+			}
+		}
+		else if (name[0] == 'O' && name[1] == '_')
+		{
+			CONS_Debug(DBG_SETUP, "Music %.8s replaced\n", name);
+			digmreplaces++;
+		}
+	}
+	if (!devparm && sreplaces)
+		CONS_Printf(M_GetText("%s sounds replaced\n"), sizeu1(sreplaces));
+	if (!devparm && mreplaces)
+		CONS_Printf(M_GetText("%s midi musics ignored\n"), sizeu1(mreplaces));
+	if (!devparm && digmreplaces)
+		CONS_Printf(M_GetText("%s digital musics replaced\n"), sizeu1(digmreplaces));
+
+	//
+	// search for sprite replacements
+	//
+#ifdef _WII
+	partstart = I_GetPreciseTime();
+#endif
+	R_AddSpriteDefs(wadnum);
+#ifdef _WII
+	spritesms = P_WiiMsSince(partstart);
+#endif
+
+	// everything from MultiSetupWadFile until ST_Start was here originally
+
+	//
+	// look for skins
+	//
+#ifdef _WII
+	partstart = I_GetPreciseTime();
+#endif
+	R_AddSkins(wadnum); // faB: wadfile index in wadfiles[]
+#ifdef _WII
+	skinsms = P_WiiMsSince(partstart);
+#endif
+
+	//
+	// edit music defs
+	//
+	S_LoadMusicDefs(wadnum);
+
+	//
+	// search for maps
+	//
+	lumpinfo = wadfiles[wadnum]->lumpinfo;
+	for (i = 0; i < numlumps; i++, lumpinfo++)
+	{
+		name = lumpinfo->name;
+
+		if (name[0] == 'M' && name[1] == 'A' && name[2] == 'P') // Ignore the headers
+		{
+			INT16 num;
+			if (name[5]!='\0')
+				continue;
+			num = (INT16)M_MapNumber(name[3], name[4]);
+
+			// we want to record whether this map exists. if it doesn't have a header, we can assume it's not relephant
+			if (num <= NUMMAPS && mapheaderinfo[num-1])
+			{
+				if (mapheaderinfo[num-1]->menuflags & LF2_EXISTSHACK)
+					G_SetGameModified(multiplayer, true); // oops, double-defined - no record attack privileges for you
+				mapheaderinfo[num-1]->menuflags |= LF2_EXISTSHACK;
+			}
+
+			if (num == gamemap)
+				partadd_replacescurrentmap = true;
+
+			CONS_Printf("%s\n", name);
+			mapsadded = true;
+		}
+	}
+	if (!mapsadded)
+		CONS_Printf(M_GetText("No maps added\n"));
+
+#ifdef _WII
+	{
+		const UINT32 totalms = P_WiiMsSince(addstart);
+
+		I_OutputMsg("Addons: %s added in %u ms (its lumps %u, sprites %u, characters %u, the rest %u)\n",
+			wadfilename, (unsigned)totalms, (unsigned)lumpsms, (unsigned)spritesms, (unsigned)skinsms,
+			(unsigned)(totalms - lumpsms - spritesms - skinsms));
+		// a server's addons can be hundreds of files: what each one costs
+		I_OutputMsg("Addons: after it %u lumps in it, %u files in all, %u KB free, %u KB static\n",
+			(unsigned)numlumps, (unsigned)numwadfiles, (unsigned)(I_GetFreeMem(NULL)>>10),
+			(unsigned)(Z_TagUsage(PU_STATIC)>>10));
+	}
+#endif
+
+	refreshdirmenu &= ~REFRESHDIR_GAMEDATA; // Under usual circumstances we'd wait for REFRESHDIR_GAMEDATA to disappear the next frame, but it's a bit too dangerous for that...
+	partadd_stage = 0;
+	return wadnum;
+}
+
+// Only exists to make sure there's no way to overwrite partadd_stage externally
+// unless you really push yourself.
+SINT8 P_PartialAddGetStage(void) {
+	return partadd_stage;
+}
+
+//
+// Set up a series of partially added WAD files.
+// Setup functions that iterate over every loaded WAD go here.
+// If fullsetup false, only do one stage per call.
+//
+boolean P_MultiSetupWadFiles(boolean fullsetup)
+{
+	if (partadd_stage < 0)
+		I_Error(M_GetText("Post-load addon setup attempted without loading any addons first"));
+
+	if (partadd_stage == 0)
+	{
+#ifdef _WII
+		const precise_t stagestart = I_GetPreciseTime();
+#endif
+		// Flush and reload HUD graphics
+		ST_UnloadGraphics();
+		HU_LoadGraphics();
+		ST_LoadGraphics();
+		ST_ReloadSkinFaceGraphics();
+#ifdef _WII
+		I_OutputMsg("Addons: the HUD's pictures were set up again in %u ms\n", (unsigned)P_WiiMsSince(stagestart));
+#endif
+
+		if (!partadd_important)
+			partadd_stage = -1; // everything done
+		else if (fullsetup)
+			++partadd_stage; // run next stage too
+	}
+
+	if (partadd_stage == 1)
+	{
+#ifdef _WII
+		// Only if the files added can change them (r_data.c)
+		const precise_t stagestart = I_GetPreciseTime();
+
+		if (R_WiiTexturesChangedBy(partadd_firstwad))
+		{
+			R_LoadTextures();
+			I_OutputMsg("Addons: the wall textures were listed again in %u ms\n", (unsigned)P_WiiMsSince(stagestart));
+		}
+		else
+			I_OutputMsg("Addons: the wall textures were left as they were, nothing in the files added changes them (%u ms to find that out)\n",
+				(unsigned)P_WiiMsSince(stagestart));
+#else
+		// Reload all textures, unconditionally for better or worse.
+		R_LoadTextures();
+#endif
+
+		if (fullsetup)
+			++partadd_stage;
+	}
+
+	if (partadd_stage == 2)
+	{
+#ifdef _WII
+		const precise_t stagestart = I_GetPreciseTime();
+#endif
+		// Reload ANIMATED / ANIMDEFS
+		P_InitPicAnims();
+#ifdef _WII
+		I_OutputMsg("Addons: the animated textures were set up again in %u ms\n", (unsigned)P_WiiMsSince(stagestart));
+#endif
+
+		// reload status bar (warning should have valid player!)
+		if (gamestate == GS_LEVEL)
+			ST_Start();
+
+		// Prevent savefile cheating
+		if (cursaveslot >= 0)
+			cursaveslot = -1;
+
+		if (partadd_replacescurrentmap && gamestate == GS_LEVEL && (netgame || multiplayer))
+		{
+			CONS_Printf(M_GetText("Current map %d replaced, ending the level to ensure consistency.\n"), gamemap);
+			if (server)
+				SendNetXCmd(XD_EXITLEVEL, NULL, 0);
+		}
+		partadd_stage = -1;
+	}
+
+	I_Assert(!fullsetup || partadd_stage < 0);
+
+	if (partadd_stage < 0)
+	{
+		partadd_important = false;
+		partadd_replacescurrentmap = false;
+#ifdef _WII
+		partadd_firstwad = UINT16_MAX;
+#endif
+		return true;
+	}
+	else
+	{
+		++partadd_stage;
+		return false;
+	}
+}
+
+#ifdef DELFILE
+boolean P_DelWadFile(void)
+{
+	sfxenum_t i;
+	const UINT16 wadnum = (UINT16)(numwadfiles - 1);
+	const lumpnum_t lumpnum = numwadfiles<<16;
+	//lumpinfo_t *lumpinfo = wadfiles[wadnum]->lumpinfo;
+	R_DelSkins(wadnum); // only used by DELFILE
+	R_DelSpriteDefs(wadnum); // only used by DELFILE
+	for (i = 0; i < NUMSFX; i++)
+	{
+		if (S_sfx[i].lumpnum != LUMPERROR && S_sfx[i].lumpnum >= lumpnum)
+		{
+			S_StopSoundByNum(i);
+			S_RemoveSoundFx(i);
+			if (S_sfx[i].lumpnum != LUMPERROR)
+			{
+				I_FreeSfx(&S_sfx[i]);
+				S_sfx[i].lumpnum = LUMPERROR;
+			}
+		}
+	}
+	W_UnloadWadFile(wadnum); // only used by DELFILE
+	R_LoadTextures();
+	return false;
+}
+#endif

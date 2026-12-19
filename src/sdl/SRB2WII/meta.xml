@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<app version="1">
+  <name>SRB2Kart</name>
+  <coder>Kart Krew</coder>
+  <version>1.6</version>
+  <release_date>20221101</release_date>
+  <short_description>Sonic Robo Blast 2 Kart</short_description>
+  <long_description>SRB2Kart is a kart racing mod based on the 3D Sonic fangame
+Sonic Robo Blast 2, itself based on a modified version of Doom Legacy.
+
+Put srb2.srb, gfx.kart, textures.kart, chars.kart, maps.kart,
+sounds.kart and music.kart next to boot.dol.</long_description>
+  <ahb_access/>
+</app>
