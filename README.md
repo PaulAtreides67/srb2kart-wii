@@ -21,9 +21,13 @@ This is an unofficial port and a work in progress. It is not made or supported b
 - A Wii with the Homebrew Channel, and an SD card.
 - The data files from the official SRB2Kart v1.6 release. They are not included here.
 
-This page has the source code only, so for now you have to build the game yourself.
+## Installing
 
-## Building
+1. Download the zip from the [Releases page](https://github.com/PaulAtreides67/srb2kart-wii/releases) and copy its `apps` folder to the root of your SD card.
+2. Copy these files from SRB2Kart v1.6 next to `boot.dol`: `srb2.srb`, `gfx.kart`, `textures.kart`, `chars.kart`, `maps.kart`, `sounds.kart`, `music.kart`, and `bonuschars.kart` if you have it.
+3. Start SRB2Kart from the Homebrew Channel.
+
+## Building it yourself
 
 You need [Docker](https://www.docker.com/). On Windows, run this from Git Bash:
 
@@ -33,16 +37,10 @@ You need [Docker](https://www.docker.com/). On Windows, run this from Git Bash:
 
 The finished app is in `bin/Wii/Release/apps/srb2kart/`. To start over, run `./build-wii.sh clean` first.
 
-## Installing
-
-1. Copy the `srb2kart` folder from `bin/Wii/Release/apps/` into the `apps` folder of your SD card.
-2. Copy these files from SRB2Kart v1.6 next to `boot.dol`: `srb2.srb`, `gfx.kart`, `textures.kart`, `chars.kart`, `maps.kart`, `sounds.kart`, `music.kart`, and `bonuschars.kart` if you have it.
-3. Start SRB2Kart from the Homebrew Channel.
-
 ## Credits and license
 
 - SRB2Kart by Kart Krew, based on Sonic Robo Blast 2 by Sonic Team Junior, which is based on [Doom Legacy](http://doomlegacy.sourceforge.net/). Original source: [STJr/Kart-Public](https://github.com/STJr/Kart-Public).
-- Wii port by PaulAtreides67.
+- Wii port by PaulAtreides67 and Claude (Anthropic's AI model).
 - Built with devkitPro, libogc and SDL2. Secure connections use [BearSSL](https://www.bearssl.org/) by Thomas Pornin (MIT license, in `libs/bearssl`).
 
 The game's source is under the GNU General Public License, version 2. See [LICENSE](LICENSE).

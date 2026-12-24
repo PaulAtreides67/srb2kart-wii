@@ -2,7 +2,7 @@
 # Builds BearSSL for the Wii: libs/bearssl/build-wii/libbearssl.a
 #
 # Run inside the devkitpro/devkitppc container, from /work/libs:
-#   MSYS_NO_PATHCONV=1 docker run --rm -v "C:/New folder/wii:/work" -w /work/libs \
+#   MSYS_NO_PATHCONV=1 docker run --rm -v "/path/to/srb2kart-wii:/work" -w /work/libs \
 #       devkitpro/devkitppc:latest bash build-bearssl-wii.sh
 #
 # The source in libs/bearssl is BearSSL's git head 7bea48e (2026-04-06), from
